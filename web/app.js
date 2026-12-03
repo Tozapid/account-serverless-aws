@@ -42,7 +42,7 @@
   };
   const ISSUER = config.issuer || "AWS account";
   // The open source project of this page, linked from the sign-in page.
-  const REPOSITORY = "https://github.com/Tozapid/account-serverless-aws";
+  const REPOSITORY = "https://github.com/Tozapid/terraform-aws-account-serverless";
   // The language is the Cognito attribute "locale" of the user; the browser
   // keeps a copy so that the sign-in page speaks it too.
   const LANGUAGE_KEY = "aws-language";

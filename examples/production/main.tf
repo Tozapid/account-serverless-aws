@@ -1,5 +1,5 @@
 # Production: your own account, domain and mails, no public sign-in and no
-# reset. Pin the module to a release tag; a newer release is a change of ref.
+# reset. Pin the module to a release; a newer release is a change of version.
 terraform {
   required_version = ">= 1.10.0"
 
@@ -27,7 +27,8 @@ provider "aws" {
 }
 
 module "account" {
-  source = "git::https://github.com/Tozapid/account-serverless-aws.git?ref=v0.5.1"
+  source  = "Tozapid/account-serverless/aws"
+  version = "0.5.2"
 
   providers = {
     aws        = aws
