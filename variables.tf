@@ -171,6 +171,6 @@ variable "sso_admin_groups" {
 
 variable "releases_repository" {
   type        = string
-  default     = "Tozapid/account-serverless-aws"
+  default     = "Tozapid/terraform-aws-account-serverless"
   description = "GitHub repository (owner/name) whose releases the settings compare the version of the site with. Empty turns the check off."
 }
