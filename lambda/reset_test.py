@@ -1,7 +1,7 @@
 import json
 import os
 import unittest
-from datetime import timedelta
+from datetime import date, timedelta
 
 import app
 import common
@@ -122,6 +122,21 @@ class ResetTest(unittest.TestCase):
             self.assertEqual(self.call("PUT", "/api/admin/settings", {"muted": []})[0], 200)
         finally:
             os.environ.pop("DEMO")
+
+
+class MonthsTest(unittest.TestCase):
+    # The seed of the costs counts months back from today and the forecast
+    # takes the length of this month: both cross the end of the year.
+    def test_months_back_and_forward_over_the_end_of_the_year(self):
+        self.assertEqual(reset.months_back(date(2026, 12, 3), -1), date(2027, 1, 1))
+        self.assertEqual(reset.months_back(date(2026, 1, 15), 1), date(2025, 12, 1))
+        self.assertEqual(reset.months_back(date(2026, 2, 1), 14), date(2024, 12, 1))
+        self.assertEqual(reset.months_back(date(2026, 5, 5), 0), date(2026, 5, 1))
+
+    def test_month_days(self):
+        self.assertEqual(reset.month_days(date(2026, 12, 31)), 31)
+        self.assertEqual(reset.month_days(date(2026, 2, 10)), 28)
+        self.assertEqual(reset.month_days(date(2028, 2, 10)), 29)
 
 
 if __name__ == "__main__":

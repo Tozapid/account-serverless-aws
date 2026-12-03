@@ -99,10 +99,10 @@ def wipe_table():
 # Costs ---------------------------------------------------------------------------------
 
 def months_back(day, count):
-    year, month = day.year, day.month - count
-    while month < 1:
-        year, month = year - 1, month + 12
-    return date(year, month, 1)
+    """The first day of the month `count` months before `day`'s; a negative
+    count goes forward, over the end of the year too."""
+    year, month = divmod(day.year * 12 + day.month - 1 - count, 12)
+    return date(year, month + 1, 1)
 
 
 def month_days(day):
