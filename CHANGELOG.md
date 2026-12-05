@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.6.0
+
+### Added
+
+- Findings: a menu of the types (rules) next to the severities, and for administrators "Acknowledge all" — every open finding of the type, of the severity or all of them, those not loaded yet too (`POST /api/findings/ack`); the dialog of a finding acknowledges all of its type.
+- A period instead of a day or a month, in CloudTrail, the traffic and the costs: the last 1, 7, 30 or 90 days (7, 30, 90 or 365 and a month of the reports for the costs), any first and last day up to 92 days (366 for the costs), and arrows that move it by its length; the address keeps it (`#trail/2026-10-01..2026-10-17`, `#costs/2026-10`). The tiles and lists count the period, the events of CloudTrail are those of its days (`/api/trail/events?from=&to=`), the costs are summed over its days, across months too (`/api/costs/summary?from=&to=`).
+- A drag over a chart of days picks the days it went over as the period, a click one day; the chart marks the period and shows at least 14 days, so that the days around it can be picked too. The charts of the overview open the costs or CloudTrail of the days picked.
+- Traffic: filters as in CloudTrail — a text, errors only (4xx, 5xx), and a click on a path, status, address, country or any value of a list; the tiles, lists and chart count what the filter keeps. Each log file also counts its requests by combination (`/api/traffic/summary`); the rarest of a busy day keep only their status, method, country, cache result, error code and hour. Logs read before this version have no combinations.
+- Costs: filters as in CloudTrail — a text and a click on a service, project, region, line type or usage type; the tiles, chart and lists count the lines of the report the filter keeps (`/api/costs/<month>/summary`). A month read before this version has none until "Refresh" or a load from S3 reads it again.
+- Settings → Rules, and "What the rules look for": an (i) after each rule says what exactly it looks for — the calls and their parameters, the thresholds and the expected regions.
+
+### Changed
+
+- Settings: the password and two-factor authentication share one tab, "Password and 2FA".
+
 ## v0.5.2
 
 ### Changed

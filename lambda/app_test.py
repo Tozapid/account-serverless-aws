@@ -190,6 +190,59 @@ class CostsTest(Base):
         self.assertEqual(month["projects"], {"wiki": 0.25, "search": 0.5, "(untagged)": 0.35})
         self.assertEqual(month["day_services"]["2026-10-01"], {"AmazonS3": 0.25, "AWSLambda": 0.5})
 
+    def test_summary_by_filter(self):
+        self.report("2026-10", [
+            self.row("2026-10-01", "AmazonS3", 0.25, tags={"user_Project": "wiki"}, usage="TimedStorage"),
+            self.row("2026-10-01", "AWSLambda", 0.5, tags={"user_Project": "wiki"}),
+            self.row("2026-10-02", "AmazonS3", 0.25, usage="Requests"),
+            self.row("2026-10-01", "AmazonS3", 0.1, kind="Tax"),
+        ])
+        self.assertNotIn("combos", self.table.items[("COST", "2026-10")])
+
+        def summary(**params):
+            status, data = self.call("GET", "/api/costs/2026-10/summary", params=params)
+            self.assertEqual(status, 200)
+            return data
+        s3 = summary(service="AmazonS3")
+        self.assertAlmostEqual(s3["total"], 0.6)
+        self.assertEqual((s3["usage_days"], s3["kinds"]), ({"2026-10-01": 0.25, "2026-10-02": 0.25}, {"Usage": 0.5, "Tax": 0.1}))
+        self.assertEqual(s3["usage"], {"AmazonS3 · TimedStorage": 0.25, "AmazonS3 · Requests": 0.25})
+        wiki = summary(service="AmazonS3", project="wiki")
+        self.assertEqual((wiki["total"], wiki["day_services"]), (0.25, {"2026-10-01": {"AmazonS3": 0.25}}))
+        self.assertEqual(summary(q="lambda")["services"], {"AWSLambda": 0.5})
+        self.assertEqual(summary(kind="Tax")["total"], 0.1)
+        # Without everything, the month as it is.
+        self.assertAlmostEqual(summary()["total"], 1.1)
+        self.assertTrue(self.call("GET", "/api/costs/2026-09/summary")[1]["empty"])
+
+    def test_summary_of_a_period(self):
+        self.report("2026-09", [self.row("2026-09-29", "AmazonS3", 1), self.row("2026-09-30", "AWSLambda", 2)])
+        self.report("2026-10", [self.row("2026-10-01", "AmazonS3", 4), self.row("2026-10-05", "AmazonS3", 8)])
+
+        def summary(**params):
+            status, data = self.call("GET", "/api/costs/summary", params=params)
+            self.assertEqual(status, 200)
+            return data
+        both = summary(**{"from": "2026-09-30", "to": "2026-10-02"})
+        self.assertEqual((both["total"], both["services"], both["missing"]), (6, {"AWSLambda": 2, "AmazonS3": 4}, []))
+        self.assertEqual(both["usage_days"], {"2026-09-30": 2, "2026-10-01": 4})
+        self.assertEqual(summary(**{"from": "2026-09-01", "to": "2026-10-31", "service": "AmazonS3"})["total"], 13)
+        # A month read before the combinations: whole and unfiltered from its
+        # sums, else missing.
+        del self.table.items[("COSTCOMBOS", "2026-09")]
+        self.assertEqual(summary(**{"from": "2026-09-01", "to": "2026-10-31"})["total"], 15)
+        part = summary(**{"from": "2026-09-30", "to": "2026-10-31"})
+        self.assertEqual((part["total"], part["missing"]), (12, ["2026-09"]))
+        self.assertEqual(self.call("GET", "/api/costs/summary", params={"from": "2025-01-01", "to": "2026-10-31"})[1]["code"], "bad_range")
+
+    def test_combinations_fit(self):
+        many = {f"2026-10-01\x1fAmazonS3\x1fglobal\x1f(untagged)\x1fUsage\x1fType{index}": 0.001 * (index + 1) for index in range(3000)}
+        packed = common.fit(many, costs.coarse, limit=2000)
+        folded = common.unpack(packed)
+        self.assertLessEqual(len(packed), 2000)
+        self.assertLess(len(folded), len(many))
+        self.assertAlmostEqual(sum(folded.values()), sum(many.values()), places=6)
+
     def test_manifest_without_files(self):
         self.report("2026-09", [self.row("2026-09-03", "AmazonS3", 1)], listed=False)
         self.assertEqual(common.plain(self.table.items[("COST", "2026-09")]["total"]), 1)
@@ -382,6 +435,45 @@ class ApiTest(Base):
         # The events take the text too.
         status, data = self.call("GET", "/api/trail/events", params={"day": "2026-10-17", "q": "createkey"})
         self.assertEqual(len(data["items"]), 2)
+
+    def test_acknowledge_all_and_by_rule(self):
+        trail.process([record("CreateAccessKey", time=f"2026-10-17T10:{minute:02d}:00Z") for minute in range(3)]
+                      + [record("TagRole", time="2026-10-17T11:00:00Z"), record("StopLogging", "cloudtrail", time="2026-10-17T12:00:00Z")])
+        status, found = self.call("GET", "/api/findings", params={"rule": "iam_credentials"})
+        self.assertEqual((status, len(found["items"])), (200, 3))
+        self.assertEqual(self.call("GET", "/api/findings", params={"rule": "nope"})[1]["code"], "bad_rule")
+        self.assertEqual(self.call("POST", "/api/findings/ack", {"rule": "iam_credentials"})[0], 403)
+        status, done = self.call("POST", "/api/findings/ack", {"rule": "iam_credentials"}, admin=True)
+        self.assertEqual((status, done["acked"]), (200, 3))
+        items = self.call("GET", "/api/findings")[1]["items"]
+        self.assertEqual(sorted(item["rule"] for item in items if not item["ack"]), ["iam_change", "trail_tampering"])
+        self.assertEqual(self.call("POST", "/api/findings/ack", {"severity": "critical"}, admin=True)[1]["acked"], 1)
+        self.assertEqual(self.call("POST", "/api/findings/ack", {}, admin=True)[1]["acked"], 1)
+        self.assertTrue(all(item["ack"] and item["ack_by"] == OWNER for item in self.call("GET", "/api/findings")[1]["items"]))
+        self.assertEqual(self.call("POST", "/api/findings/ack", {}, admin=True)[1]["acked"], 0)
+
+    def test_events_and_summary_of_a_period(self):
+        trail.process([record("TagRole", time=f"2026-10-{day:02d}T09:{minute:02d}:00Z") for day in (14, 16, 17) for minute in range(3)])
+        status, data = self.call("GET", "/api/trail/events", params={"from": "2026-10-13", "to": "2026-10-17"})
+        self.assertEqual((status, len(data["items"]), data["items"][0]["time"], data["items"][-1]["time"]),
+                         (200, 9, "2026-10-17T09:02:00Z", "2026-10-14T09:00:00Z"))
+        # A page at a time across the days, the cursor goes on from the day it ended in.
+        app.EVENTS_PAGE = 2
+        try:
+            seen, cursor = [], None
+            while True:
+                data = self.call("GET", "/api/trail/events", params={"from": "2026-10-13", "to": "2026-10-17", **({"cursor": cursor} if cursor else {})})[1]
+                seen += [item["time"] for item in data["items"]]
+                cursor = data["next_cursor"]
+                if not cursor:
+                    break
+            self.assertEqual(seen, sorted(seen, reverse=True))
+            self.assertEqual(len(seen), 9)
+        finally:
+            app.EVENTS_PAGE = 200
+        status, data = self.call("GET", "/api/trail/summary", params={"from": "2026-10-13", "to": "2026-10-17", "start": "2026-10-16",
+                                                                      "end": "2026-10-17", "name": "TagRole"})
+        self.assertEqual((data["day"]["events"], data["days"]["2026-10-14"]["events"], data["days"]["2026-10-15"]), (6, 3, None))
 
     def test_settings(self):
         self.assertEqual(self.call("PUT", "/api/admin/settings", {"muted": []})[0], 403)
@@ -597,6 +689,36 @@ class TrafficTest(Base):
         status, days = self.call("GET", "/api/traffic/days", params={"source": "cloudfront/wiki-serverless", "from": "2026-10-16", "to": "2026-10-17"})
         self.assertEqual((days["days"]["2026-10-17"]["requests"], days["days"]["2026-10-16"]), (4, None))
         self.assertEqual(self.call("GET", "/api/traffic/day", params={"source": "../x"})[1]["code"], "bad_source")
+
+    def test_period_and_filter(self):
+        lines = [self.cf_line("/", 200), self.cf_line("/app.js", 200), self.cf_line("/api/me", 403, result="Error", country="US"),
+                 self.cf_line("/wp-login.php", 404, result="Miss", ip="203.0.113.9")]
+        self.put(self.CF, "\n".join(lines))
+        self.put(self.CF.replace("17", "16"), "\n".join(line.replace("2026-10-17", "2026-10-16") for line in lines[:2]))
+        source = "cloudfront/wiki-serverless"
+        status, data = self.call("GET", "/api/traffic/day", params={"source": source, "from": "2026-10-10", "to": "2026-10-17"})
+        self.assertEqual((status, data["counts"]["requests"], data["counts"]["paths"]["/"]), (200, 6, 2))
+        self.assertIsNone(self.call("GET", "/api/traffic/day", params={"source": source, "from": "2026-10-01", "to": "2026-10-02"})[1]["counts"])
+        self.assertEqual(self.call("GET", "/api/traffic/day", params={"source": source, "from": "2026-10-17", "to": "2026-10-01"})[1]["code"], "bad_range")
+
+        def summary(**params):
+            status, data = self.call("GET", "/api/traffic/summary", params={"source": source, "from": "2026-10-15", "to": "2026-10-17",
+                                                                            "start": "2026-10-16", "end": "2026-10-17", **params})
+            self.assertEqual(status, 200)
+            return data
+        de = summary(country="DE")
+        self.assertEqual(de["days"]["2026-10-15"], None)
+        self.assertEqual((de["days"]["2026-10-17"]["requests"], de["days"]["2026-10-16"]["requests"]), (3, 2))
+        self.assertEqual((de["counts"]["requests"], de["counts"]["ips"]), (5, {"198.51.100.1": 4, "203.0.113.9": 1}))
+        errors = summary(errors="1", start="2026-10-17")
+        self.assertEqual((errors["counts"]["requests"], errors["counts"]["s4xx"], errors["counts"]["paths"]),
+                         (2, 2, {"/api/me": 1, "/wp-login.php": 1}))
+        self.assertEqual(summary(ip="203.0.113.9", status="404")["counts"]["requests"], 1)
+        self.assertEqual(summary(q="WP-LOGIN")["counts"]["countries"], {"DE": 1})
+        # Folded into the day, the counts stay the same.
+        traffic.compact(source, "2026-10-17")
+        self.assertEqual(summary(country="DE"), de)
+        self.assertIsNone(summary(start="2026-10-14", end="2026-10-15")["counts"])
 
 
 class ArmResetTest(unittest.TestCase):

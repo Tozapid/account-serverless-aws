@@ -14,17 +14,36 @@
     view: "overview",
     recommendations: null,
     // The access logs: the sources (a distribution or a bucket), the one
-    // shown, its day, the totals of the 14 days to it and the lists of the day.
+    // shown, its period (a day or more, the address keeps it:
+    // #traffic/2026-10-01..2026-10-17), the totals of the days of the chart
+    // and the totals and lists of the period.
     trafficSources: null,
     trafficSource: "",
-    trafficDay: null,
+    trafficFrom: null,
+    trafficTo: null,
     trafficDays: {},
     trafficCounts: null,
+    // The filter of the traffic, as that of the events: what the period's
+    // requests are narrowed to, and what it keeps (/api/traffic/summary).
+    trafficFilter: { text: "", errors: false, fields: {} },
+    trafficSummary: null,
+    // The filter of the costs: the services, regions, projects, line types
+    // and usage types clicked, and a text; the month it keeps
+    // (/api/costs/<month>/summary).
+    costFilter: { text: "", fields: {} },
+    costSummary: null,
+    // The same of the days of the chart, when it shows more than the period.
+    costChart: null,
     overview: null,
+    // The months of the cost reports, and the period of the costs: a month
+    // or any days, up to COST_DAYS (#costs/2026-10, #costs/2026-10-01..2026-11-15).
     periods: [],
-    period: null,
-    month: null,
-    day: null,
+    costFrom: null,
+    costTo: null,
+    // The period of CloudTrail: a day, or several (#trail/2026-10-01..2026-10-17),
+    // and the counters of the days of its chart.
+    trailFrom: null,
+    trailTo: null,
     days: [],
     events: [],
     eventsCursor: null,
@@ -38,6 +57,8 @@
     findings: [],
     findingsCursor: null,
     severity: "",
+    // The type of the findings shown (a rule), or all of them.
+    findingRule: "",
     openOnly: false,
   };
   const ISSUER = config.issuer || "AWS account";
@@ -47,6 +68,10 @@
   // keeps a copy so that the sign-in page speaks it too.
   const LANGUAGE_KEY = "aws-language";
   const VIEWS = ["overview", "costs", "trail", "traffic", "findings"];
+  const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
+  // The longest period the API reads at once; of the costs, a year.
+  const MAX_DAYS = 92;
+  const COST_DAYS = 366;
   let language = i18n.fallback;
   let pool = null;
   let toastTimer = null;
@@ -196,6 +221,11 @@
 
   function today() {
     return new Date().toISOString().slice(0, 10);
+  }
+
+  // The number of days of first…last, both counted.
+  function spanDays(first, last) {
+    return Math.round((Date.parse(last + "T12:00:00Z") - Date.parse(first + "T12:00:00Z")) / 86400000) + 1;
   }
 
   function sum(values) {
@@ -505,15 +535,103 @@
   }
 
   // Navigation -------------------------------------------------------------
-  // The address keeps the view and its month or day: #costs/2026-10,
-  // #trail/2026-10-17, #findings.
+  // The address keeps the view and its period: a day, first..last or, for
+  // the costs, a month: #costs/2026-10, #trail/2026-10-01..2026-10-17,
+  // #traffic/2026-10-17, #findings.
+
+  function monthEnd(period) {
+    return addDays(addDays(period + "-01", 32).slice(0, 7) + "-01", -1);
+  }
+
+  // A month up to today.
+  function monthPeriod(period) {
+    const last = monthEnd(period);
+    return [period + "-01", last > today() ? today() : last];
+  }
+
+  // The period of an address: [first, last], at most `most` days; null
+  // for none.
+  function readPeriod(arg, most) {
+    if (/^\d{4}-\d{2}$/.test(arg || "")) return monthPeriod(arg);
+    const [first, last] = (arg || "").split("..");
+    if (!DAY_RE.test(first || "")) return null;
+    const end = DAY_RE.test(last || "") && last >= first ? last : first;
+    return [spanDays(first, end) > most ? addDays(end, 1 - most) : first, end];
+  }
 
   function readHash() {
     const [view, arg] = location.hash.replace(/^#/, "").split("/");
     state.view = VIEWS.includes(view) ? view : "overview";
-    if (state.view === "costs" && /^\d{4}-\d{2}$/.test(arg || "")) state.period = arg;
-    if (state.view === "trail") state.day = /^\d{4}-\d{2}-\d{2}$/.test(arg || "") ? arg : state.day || today();
-    if (state.view === "traffic") state.trafficDay = /^\d{4}-\d{2}-\d{2}$/.test(arg || "") ? arg : state.trafficDay || today();
+    if (state.view === "costs") {
+      const period = readPeriod(arg, COST_DAYS) || (state.costTo ? [state.costFrom, state.costTo] : monthPeriod(today().slice(0, 7)));
+      [state.costFrom, state.costTo] = period;
+    }
+    if (state.view === "trail") {
+      [state.trailFrom, state.trailTo] = readPeriod(arg, MAX_DAYS) || (state.trailTo ? [state.trailFrom, state.trailTo] : [today(), today()]);
+    }
+    if (state.view === "traffic") {
+      [state.trafficFrom, state.trafficTo] = readPeriod(arg, MAX_DAYS) || (state.trafficTo ? [state.trafficFrom, state.trafficTo] : [today(), today()]);
+    }
+  }
+
+  // The address of a period: a day, or first..last.
+  function periodArg(first, last) {
+    return first === last ? first : first + ".." + last;
+  }
+
+  // The days of the chart of a period: its own, or the 14 days to its last
+  // when it is shorter, so that the days around it can be picked too.
+  function chartDays(first, last) {
+    return spanDays(first, last) < 14 ? [addDays(last, -13), last] : [first, last];
+  }
+
+  // A period picked on a chart or in a toolbar, as the address of a view:
+  // up to today and at most `most` days.
+  function goPeriod(view, first, last, most) {
+    const end = last > today() ? today() : last;
+    let start = first > end ? end : first;
+    if (spanDays(start, end) > most) start = addDays(end, 1 - most);
+    go(view, periodArg(start, end));
+  }
+
+  // The toolbar of a period: what comes before it (a source, a month), the
+  // lengths up to today, the first and the last day, and arrows that move it
+  // by its length.
+  function periodToolbar(view, first, last, { most, before, lengths }) {
+    const span = spanDays(first, last);
+    const move = (start, end) => goPeriod(view, start, end, most);
+    return el("div", { class: "toolbar" }, [
+      ...[].concat(before || []),
+      el("div", { class: "seg", role: "group", "aria-label": t("traffic.period") }, (lengths || [1, 7, 30, 90]).map((count) => el("button", {
+        type: "button",
+        class: span === count && last === today() ? "active" : "",
+        "aria-pressed": String(span === count && last === today()),
+        onclick: () => move(addDays(today(), 1 - count), today()),
+      }, t("traffic.lastDays", { count })))),
+      el("div", { class: "period" }, [
+        el("button", { type: "button", class: "ghost", "aria-label": t("traffic.earlier"), onclick: () => move(addDays(first, -span), addDays(last, -span)) }, "←"),
+        el("input", {
+          type: "date", value: first, max: today(), "aria-label": t("traffic.from"),
+          onchange: (event) => {
+            const start = event.target.value;
+            if (!start) return;
+            move(start, start > last ? start : spanDays(start, last) > most ? addDays(start, most - 1) : last);
+          },
+        }),
+        el("span", { class: "muted" }, "—"),
+        el("input", {
+          type: "date", value: last, max: today(), "aria-label": t("traffic.to"),
+          onchange: (event) => event.target.value && move(event.target.value < first ? event.target.value : first, event.target.value),
+        }),
+        el("button", { type: "button", class: "ghost", "aria-label": t("traffic.later"), disabled: last >= today(), onclick: () => move(addDays(first, span), addDays(last, span)) }, "→"),
+      ]),
+      el("span", { class: "muted small" }, t("trail.utc")),
+    ]);
+  }
+
+  // A chart of days with the hint that a drag over it picks a period.
+  function periodSection(title, chart, actions) {
+    return section(title, [chart, el("p", { class: "hint" }, t("chart.selectHint"))], actions);
   }
 
   function go(view, arg) {
@@ -582,6 +700,58 @@
     ]);
   }
 
+  // One tooltip for the whole page, put next to the (i) it explains: on
+  // hover and focus, and on a tap for a phone. In a modal dialog it goes
+  // into the dialog, which is above the rest of the page.
+  let infoTip = null;
+
+  function infoButton(text) {
+    const button = el("button", { type: "button", class: "info", "aria-label": text }, "i");
+    const show = () => {
+      if (!infoTip) infoTip = el("div", { class: "info-tip hidden", role: "tooltip" });
+      const host = button.closest("dialog") || document.body;
+      if (infoTip.parentNode !== host) host.append(infoTip);
+      infoTip.textContent = text;
+      infoTip.classList.remove("hidden");
+      const box = button.getBoundingClientRect();
+      const width = infoTip.offsetWidth;
+      const left = Math.min(Math.max(8, box.left + box.width / 2 - width / 2), document.documentElement.clientWidth - width - 8);
+      const below = box.bottom + 8 + infoTip.offsetHeight < window.innerHeight;
+      infoTip.style.left = left + "px";
+      infoTip.style.top = Math.max(8, below ? box.bottom + 8 : box.top - 8 - infoTip.offsetHeight) + "px";
+      infoTip.owner = button;
+    };
+    const hide = () => {
+      if (infoTip && infoTip.owner === button) infoTip.classList.add("hidden");
+    };
+    button.addEventListener("mouseenter", show);
+    button.addEventListener("focus", show);
+    button.addEventListener("mouseleave", hide);
+    button.addEventListener("blur", hide);
+    button.addEventListener("click", (event) => {
+      // Inside the label of a rule's switch the tap must not flip it.
+      event.preventDefault();
+      event.stopPropagation();
+      if (infoTip && !infoTip.classList.contains("hidden") && infoTip.owner === button) hide();
+      else show();
+    });
+    return button;
+  }
+
+  // What exactly a rule looks for, with the numbers it goes by and the
+  // expected regions (rule_params of /api/me, params of /api/rules).
+  function ruleInfo(id, params) {
+    const values = {
+      threshold: params.denied_threshold, days: params.learn_days, factor: number(params.spike_factor),
+      min: money(params.spike_min_usd), spikeDays: params.spike_days, baseline: params.spike_baseline,
+      savings: money(params.savings_min_usd), regions: params.regions && params.regions.length ? params.regions.join(", ") : t("ruleInfo.noRegions"),
+    };
+    const text = t("ruleInfo." + id, values);
+    const source = (state.me.rules.find((rule) => rule.id === id) || {}).source;
+    if (id === "access_denied") return text + "\n\n" + t("ruleInfo.ignoredNote");
+    return source === "trail" && id !== "insight" ? text + "\n\n" + t("ruleInfo.trailNote") : text;
+  }
+
   // The amounts of a map as rows with a bar of their share, biggest first.
   // With pick, a row is a button: pick(key) gets the key of the row, and
   // picked(key) marks the chosen one.
@@ -593,7 +763,7 @@
       class: picked && picked(key) ? "pickable picked" : "pickable",
       tabindex: "0",
       role: "button",
-      title: t("trail.pick"),
+      title: t("filter.pick"),
       onclick: () => pick(key),
       onkeydown: (event) => (event.key === "Enter" || event.key === " ") && (event.preventDefault(), pick(key)),
     } : {});
@@ -604,15 +774,149 @@
     ]))));
   }
 
-  // Columns of a month's usage by day, the biggest services in colour and the
-  // rest in "other".
-  function costChart(month, until) {
-    const period = month.period;
-    const first = period + "-01";
-    const last = addDays(addDays(first, 32).slice(0, 7) + "-01", -1);
-    const end = until && until < last ? until : last;
+  // Filters -----------------------------------------------------------------
+  // The events, the traffic and the costs are filtered alike: a text, a
+  // switch or two and the values clicked in their lists and tables (fields),
+  // all of them at once; the server counts what the filter keeps.
+
+  function isFiltering(filter) {
+    return Boolean(Object.keys(filter.fields).length || filter.text.trim() || filter.errors || filter.writes);
+  }
+
+  function filterQuery(filter) {
+    const params = new URLSearchParams();
+    if (filter.errors) params.set("errors", "1");
+    if (filter.writes) params.set("writes", "1");
+    if (filter.text.trim()) params.set("q", filter.text.trim());
+    Object.entries(filter.fields).forEach(([name, value]) => params.set(name, value));
+    return params;
+  }
+
+  // Whether the filter already holds these values.
+  function hasFields(filter, fields) {
+    return Object.entries(fields).every(([name, value]) => filter.fields[name] === value);
+  }
+
+  // A click on a value adds it to the filter, next to those picked before
+  // (a principal and a service, say); a second click on it takes it back.
+  function toggleFields(filter, fields, reload) {
+    const next = { ...filter.fields };
+    if (hasFields(filter, fields)) Object.keys(fields).forEach((name) => delete next[name]);
+    else Object.assign(next, fields);
+    filter.fields = next;
+    reload();
+  }
+
+  function clearFilter(filter) {
+    filter.text = "";
+    filter.fields = {};
+    if ("errors" in filter) filter.errors = false;
+    if ("writes" in filter) filter.writes = false;
+  }
+
+  // The page drawn again; the search box keeps the focus and the caret.
+  function renderKeepingSearch() {
+    const active = document.activeElement;
+    const typingHere = active && active.matches(".filters input[type=search]");
+    const caret = typingHere ? active.selectionStart : 0;
+    render();
+    if (typingHere) {
+      const again = document.querySelector(".filters input[type=search]");
+      again.focus();
+      again.setSelectionRange(caret, caret);
+    }
+  }
+
+  // Typing waits a moment before the server is asked.
+  let typing = null;
+  function soon(reload) {
+    clearTimeout(typing);
+    typing = setTimeout(reload, 400);
+  }
+
+  // The search box and the switches of a filter, the values picked and a
+  // hint. label(name) names a field on its chip.
+  function filterPanel(filter, { placeholder, checks, label, reload, hint }) {
+    const search = el("input", {
+      type: "search",
+      value: filter.text,
+      placeholder,
+      "aria-label": placeholder,
+      oninput: (event) => {
+        filter.text = event.target.value;
+        soon(reload);
+      },
+    });
+    const check = ([key, text]) => el("label", { class: "check" }, [el("input", {
+      type: "checkbox",
+      checked: filter[key],
+      onchange: (event) => {
+        filter[key] = event.target.checked;
+        reload();
+      },
+    }), text]);
+    return el("div", { class: "panel filters" }, [
+      el("div", { class: "events-tools" }, [search, ...(checks || []).map(check)]),
+      filterChips(filter, label, reload),
+      hint ? el("p", { class: "hint" }, hint) : null,
+    ]);
+  }
+
+  function filterChips(filter, label, reload) {
+    if (!isFiltering(filter)) return null;
+    return el("div", { class: "chips" }, [
+      ...Object.entries(filter.fields).map(([name, value]) => el("span", { class: "chip" }, [
+        el("span", { class: "muted" }, label(name) + ": "),
+        el("span", { class: "mono" }, value),
+        el("button", {
+          type: "button",
+          class: "chip-remove",
+          "aria-label": t("trail.removeFilter", { field: label(name) }),
+          onclick: () => {
+            const next = { ...filter.fields };
+            delete next[name];
+            filter.fields = next;
+            reload();
+          },
+        }, "×"),
+      ])),
+      el("button", {
+        type: "button",
+        class: "link-button small",
+        onclick: () => {
+          clearFilter(filter);
+          reload();
+        },
+      }, t("trail.clearFilter")),
+    ]);
+  }
+
+  // The filter in a few words, for the legend: the picked values, the text
+  // and the switches.
+  function filterLabel(filter) {
+    const parts = Object.values(filter.fields);
+    if (filter.text.trim()) parts.push(`«${filter.text.trim()}»`);
+    if (filter.writes) parts.push(t("trail.onlyChanges"));
+    if (filter.errors) parts.push(t("trail.onlyErrors"));
+    return t("trail.found", { value: parts.join(" · ") });
+  }
+
+  // A list whose rows narrow the filter: toFields(key) gives the values a
+  // row stands for.
+  function pickList(title, values, filter, toFields, reload, { nameOf, unit, limit, hint } = {}) {
+    return section(title, [
+      shareTable(values, unit === undefined ? null : unit, nameOf, limit || 8,
+        (key) => toggleFields(filter, toFields(key), reload), (key) => hasFields(filter, toFields(key))),
+      hint ? el("p", { class: "hint" }, hint) : null,
+    ]);
+  }
+
+  // Columns of the usage by day of first…last, the biggest services in
+  // colour and the rest in "other". options: select and selected of
+  // charts.columns.
+  function costChart(month, first, last, options) {
     const labels = [];
-    for (let day = first; day <= end; day = addDays(day, 1)) labels.push(day);
+    for (let day = first; day <= last; day = addDays(day, 1)) labels.push(day);
     const byDay = month.day_services || {};
     const totals = {};
     Object.values(byDay).forEach((services) => Object.entries(services).forEach(([name, value]) => {
@@ -631,16 +935,18 @@
         return Number(services[key] || 0);
       },
       format: (amount) => money(amount, unit),
-      tick: (day) => String(Number(day.slice(8))),
+      // Within a month the number of the day is enough.
+      tick: (day) => (first.slice(0, 7) === last.slice(0, 7) ? String(Number(day.slice(8))) : dayName(day, "short")),
       title: (day) => dayName(day),
       totalLabel: t("chart.total"),
-      label: t("costs.chart", { month: monthName(period) }),
+      label: t("costs.chartPeriod", { first: dayName(first), last: dayName(last) }),
       key: "costs",
       legendTitle: t("chart.legendHint"),
+      ...(options || {}),
     });
   }
 
-  function trailChart(days, first, last, summary) {
+  function trailChart(days, first, last, summary, options) {
     const byDay = Object.fromEntries((days || []).map((item) => [item.day, item]));
     const labels = [];
     for (let day = first; day <= last; day = addDays(day, 1)) labels.push(day);
@@ -650,7 +956,7 @@
     return charts.columns({
       labels,
       series: found
-        ? [{ key: "found", label: filterLabel() }, { key: "rest", label: t("trail.otherCalls"), other: true }]
+        ? [{ key: "found", label: filterLabel(state.eventFilter) }, { key: "rest", label: t("trail.otherCalls"), other: true }]
         : [{ key: "writes", label: t("trail.changes") }, { key: "reads", label: t("trail.reads") }],
       value: (day, key) => {
         const item = byDay[day] || {};
@@ -670,21 +976,9 @@
       height: 160,
       key: found ? "trail-found" : "trail",
       legendTitle: t("chart.legendHint"),
+      ...(options || {}),
     });
   }
-
-  // The filter in a few words, for the legend: the picked values, the text
-  // and the switches.
-  function filterLabel() {
-    const filter = state.eventFilter;
-    const parts = Object.values(filter.fields);
-    if (filter.text.trim()) parts.push(`«${filter.text.trim()}»`);
-    if (filter.writes) parts.push(t("trail.onlyChanges"));
-    if (filter.errors) parts.push(t("trail.onlyErrors"));
-    return t("trail.found", { value: parts.join(" · ") });
-  }
-
-
 
   // "AmazonEC2" reads better as "EC2".
   function serviceName(code) {
@@ -725,7 +1019,9 @@
     ];
     parts.push(budgetsPanel(data.budgets));
     if (month) {
-      parts.push(section(t("overview.daily", { month: monthName(month.period) }), [costChart(month, data.today)],
+      const [first, last] = monthPeriod(month.period);
+      parts.push(periodSection(t("overview.daily", { month: monthName(month.period) }),
+        costChart(month, first, last < data.today ? last : data.today, { select: (start, end) => goPeriod("costs", start, end, COST_DAYS) }),
         el("button", { type: "button", class: "ghost", onclick: () => go("costs", month.period) }, t("overview.allCosts"))));
     } else {
       parts.push(section(t("nav.costs"), el("p", { class: "muted" }, t("costs.noReport"))));
@@ -733,7 +1029,7 @@
     const first = addDays(data.today, -13);
     parts.push(el("div", { class: "columns" }, [
       month ? section(t("costs.services"), shareTable(month.services, unit, serviceName, 8)) : null,
-      section(t("overview.trail"), [trailChart(data.trail, first, data.today)],
+      periodSection(t("overview.trail"), trailChart(data.trail, first, data.today, null, { select: (start, end) => goPeriod("trail", start, end, MAX_DAYS) }),
         el("button", { type: "button", class: "ghost", onclick: () => go("trail", data.today) }, t("overview.allTrail"))),
     ]));
     parts.push(section(t("overview.latest"), findings.latest.length
@@ -775,11 +1071,53 @@
   // Costs -------------------------------------------------------------------
 
   async function loadCosts() {
-    state.periods = (await api("/costs")).periods || [];
-    if (!state.period) state.period = state.periods[state.periods.length - 1] || today().slice(0, 7);
-    const [month, recommendations] = await Promise.all([api("/costs/" + state.period), api("/recommendations")]);
-    state.month = month;
+    const [list, recommendations, summary] = await Promise.all([api("/costs"), api("/recommendations"), loadCostSummary()]);
+    state.periods = list.periods || [];
     state.recommendations = recommendations;
+    [state.costSummary, state.costChart] = summary;
+  }
+
+  // The days of the period summed as a month is, of what the filter keeps,
+  // and those of the chart when it shows more days than the period.
+  async function loadCostSummary() {
+    const ask = (first, last) => {
+      const params = filterQuery(state.costFilter);
+      params.set("from", first);
+      params.set("to", last);
+      return api("/costs/summary?" + params);
+    };
+    const [first, last] = chartDays(state.costFrom, state.costTo);
+    const period = ask(state.costFrom, state.costTo);
+    const chart = first === state.costFrom ? period : ask(first, last);
+    return Promise.all([period, chart]);
+  }
+
+  async function reloadCosts() {
+    try {
+      [state.costSummary, state.costChart] = await loadCostSummary();
+    } catch (error) {
+      toast(error.message);
+    }
+    renderKeepingSearch();
+  }
+
+  const COST_LABELS = { service: "costs.service", region: "costs.region", project: "costs.project", kind: "costs.kind", usage: "costs.usageType" };
+
+  // The values a row of a list of the costs stands for: "AmazonS3 · Requests"
+  // of the usage types is a service and a usage type.
+  const COST_FIELDS = {
+    services: (key) => ({ service: key }),
+    regions: (key) => ({ region: key }),
+    projects: (key) => ({ project: key }),
+    kinds: (key) => ({ kind: key }),
+    usage: (key) => {
+      const [service, ...usage] = key.split(" · ");
+      return { service, usage: usage.join(" · ") };
+    },
+  };
+
+  function kindName(key) {
+    return t("kind." + key) === "kind." + key ? key : t("kind." + key);
   }
 
   // What Cost Optimization Hub would change, the biggest savings first.
@@ -807,9 +1145,16 @@
   }
 
   function costsView() {
-    const month = state.month;
-    const picker = el("select", { "aria-label": t("costs.month"), onchange: (event) => go("costs", event.target.value) },
-      (state.periods.length ? state.periods : [state.period]).slice().reverse().map((period) => el("option", { value: period, selected: period === state.period }, monthName(period))));
+    const first = state.costFrom;
+    const last = state.costTo;
+    // The month of the period, when it is one month up to its end or today.
+    const [monthFirst, monthLast] = monthPeriod(first.slice(0, 7));
+    const month = first === monthFirst && last === monthLast ? first.slice(0, 7) : "";
+    const periods = state.periods.includes(today().slice(0, 7)) ? state.periods : [...state.periods, today().slice(0, 7)];
+    const picker = el("select", { "aria-label": t("costs.month"), onchange: (event) => event.target.value && go("costs", event.target.value) }, [
+      month ? null : el("option", { value: "", selected: true }, t("costs.anyPeriod")),
+      ...periods.slice().reverse().map((period) => el("option", { value: period, selected: period === month }, monthName(period))),
+    ]);
     const refresh = state.me.admin && !state.me.demo ? el("button", {
       type: "button",
       class: "ghost",
@@ -823,28 +1168,51 @@
         }
       },
     }, t("costs.refresh")) : null;
-    const head = el("div", { class: "toolbar" }, [picker, refresh, month && !month.empty ? el("span", { class: "muted small" }, t("costs.updated", { date: when(month.updated) })) : null]);
-    if (!month || state.month.period !== state.period) return [head, loading()];
-    if (month.empty) return [head, el("p", { class: "muted panel" }, t("costs.noReport")), recommendationsPanel()];
-    const unit = month.currency || "USD";
-    const kinds = month.kinds || {};
+    const data = state.costSummary && state.costSummary.from === first && state.costSummary.to === last ? state.costSummary : null;
+    const head = periodToolbar("costs", first, last, { most: COST_DAYS, before: picker, lengths: [7, 30, 90, 365] });
+    const tools = el("div", { class: "toolbar" }, [refresh, data && data.updated ? el("span", { class: "muted small" }, t("costs.updated", { date: when(data.updated) })) : null]);
+    if (!data) return [head, tools, loading()];
+    if (data.empty) return [head, tools, el("p", { class: "muted panel" }, t("costs.noReport")), recommendationsPanel()];
+    const filter = state.costFilter;
+    const panel = filterPanel(filter, {
+      placeholder: t("costs.filter"),
+      label: (name) => t(COST_LABELS[name]),
+      reload: reloadCosts,
+      hint: t("costs.filterHint"),
+    });
+    // A month read before the combinations were kept counts only when the
+    // period takes it whole and nothing filters; else it is left out.
+    const missing = data.missing && data.missing.length
+      ? el("p", { class: "demo-note" }, t("costs.missing", { months: data.missing.map(monthName).join(", ") })) : null;
+    const unit = data.currency || "USD";
+    const kinds = data.kinds || {};
     const credits = Number(kinds.Credit || 0) + Number(kinds.Refund || 0);
+    const sub = data.filtered ? t("trail.filtered") : null;
+    const tone = data.filtered ? "picked" : "";
+    const [chartFirst, chartLast] = chartDays(first, last);
+    const list = (title, key, options) => pickList(title, data[key], filter, COST_FIELDS[key], reloadCosts, { unit, limit: 50, ...options });
     return [
       head,
+      tools,
+      panel,
+      missing,
       el("div", { class: "tiles" }, [
-        tile(t("costs.total"), money(month.total, unit)),
-        tile(t("costs.usage"), money(sum(month.usage_days), unit)),
-        tile(t("costs.tax"), money(kinds.Tax || 0, unit)),
-        tile(t("costs.credits"), money(credits, unit)),
+        tile(t("costs.total"), money(data.total, unit), sub, tone),
+        tile(t("costs.usage"), money(sum(data.usage_days), unit), sub, tone),
+        tile(t("costs.tax"), money(kinds.Tax || 0, unit), sub, tone),
+        tile(t("costs.credits"), money(credits, unit), sub, tone),
       ]),
-      section(t("costs.byDay"), costChart(month)),
+      periodSection(t("costs.byDay"), costChart(state.costChart || data, chartFirst, chartLast > today() ? today() : chartLast, {
+        select: (start, end) => goPeriod("costs", start, end, COST_DAYS),
+        selected: [first, last],
+      })),
       el("div", { class: "columns" }, [
-        section(t("costs.services"), shareTable(month.services, unit, serviceName)),
-        section(t("costs.projects"), [shareTable(month.projects, unit, (key) => (key && key !== "(untagged)" ? key : t("costs.untagged"))), el("p", { class: "hint" }, t("costs.projectsHint"))]),
-        section(t("costs.regions"), shareTable(month.regions, unit, (key) => (key === "global" ? t("costs.global") : key))),
-        section(t("costs.kinds"), shareTable(month.kinds, unit, (key) => t("kind." + key) === "kind." + key ? key : t("kind." + key))),
+        list(t("costs.services"), "services", { nameOf: serviceName }),
+        list(t("costs.projects"), "projects", { nameOf: (key) => (key && key !== "(untagged)" ? key : t("costs.untagged")), hint: t("costs.projectsHint") }),
+        list(t("costs.regions"), "regions", { nameOf: (key) => (key === "global" ? t("costs.global") : key) }),
+        list(t("costs.kinds"), "kinds", { nameOf: kindName }),
       ]),
-      section(t("costs.usageTypes"), shareTable(month.usage, unit)),
+      list(t("costs.usageTypes"), "usage"),
       recommendationsPanel(),
     ];
   }
@@ -852,9 +1220,9 @@
   // CloudTrail --------------------------------------------------------------
 
   async function loadTrail() {
-    const first = addDays(state.day, -13);
+    const [first, last] = chartDays(state.trailFrom, state.trailTo);
     const [days, events, summary] = await Promise.all([
-      api(`/trail/days?from=${first}&to=${state.day}`),
+      api(`/trail/days?from=${first}&to=${last}`),
       api("/trail/events?" + eventQuery()),
       loadSummary(),
     ]);
@@ -865,32 +1233,28 @@
   }
 
   function filtering() {
-    const filter = state.eventFilter;
-    return Boolean(Object.keys(filter.fields).length || filter.text.trim() || filter.errors || filter.writes);
+    return isFiltering(state.eventFilter);
   }
 
   function filterParams() {
-    const filter = state.eventFilter;
-    const params = new URLSearchParams();
-    if (filter.errors) params.set("errors", "1");
-    if (filter.writes) params.set("writes", "1");
-    if (filter.text.trim()) params.set("q", filter.text.trim());
-    Object.entries(filter.fields).forEach(([name, value]) => params.set(name, value));
-    return params;
+    return filterQuery(state.eventFilter);
   }
 
   async function loadSummary() {
     if (!filtering()) return null;
     const params = filterParams();
-    params.set("from", addDays(state.day, -13));
-    params.set("to", state.day);
-    params.set("day", state.day);
+    const [first, last] = chartDays(state.trailFrom, state.trailTo);
+    params.set("from", first);
+    params.set("to", last);
+    params.set("start", state.trailFrom);
+    params.set("end", state.trailTo);
     return api("/trail/summary?" + params);
   }
 
   function eventQuery(cursor) {
     const params = filterParams();
-    params.set("day", state.day);
+    params.set("from", state.trailFrom);
+    params.set("to", state.trailTo);
     if (cursor) params.set("cursor", cursor);
     return params.toString();
   }
@@ -915,23 +1279,7 @@
     } catch (error) {
       toast(error.message);
     }
-    // The search box keeps the focus and the caret through the redraw.
-    const active = document.activeElement;
-    const typingHere = active && active.matches(".filters input[type=search]");
-    const caret = typingHere ? active.selectionStart : 0;
-    render();
-    if (typingHere) {
-      const again = document.querySelector(".filters input[type=search]");
-      again.focus();
-      again.setSelectionRange(caret, caret);
-    }
-  }
-
-  // Typing waits a moment before the server is asked.
-  let typing = null;
-  function reloadSoon() {
-    clearTimeout(typing);
-    typing = setTimeout(reloadEvents, 400);
+    renderKeepingSearch();
   }
 
   // The fields of the events a row of a list stands for: "s3:PutObject" of
@@ -947,24 +1295,12 @@
     regions: (key) => ({ region: key }),
   };
 
-  // Whether the filter already holds these values.
-  function picked(fields) {
-    return Object.entries(fields).every(([name, value]) => state.eventFilter.fields[name] === value);
-  }
-
-  // A click on a value adds it to the filter, next to those picked before
-  // (a principal and a service, say); a second click on it takes it back.
   function pickEvents(fields) {
-    const next = { ...state.eventFilter.fields };
-    if (picked(fields)) Object.keys(fields).forEach((name) => delete next[name]);
-    else Object.assign(next, fields);
-    state.eventFilter.fields = next;
-    reloadEvents();
+    toggleFields(state.eventFilter, fields, reloadEvents);
   }
 
   function topList(title, values, list) {
-    const toFields = LIST_FIELDS[list];
-    return section(title, shareTable(values, null, null, 8, (key) => pickEvents(toFields(key)), (key) => picked(toFields(key))));
+    return pickList(title, values, state.eventFilter, LIST_FIELDS[list], reloadEvents);
   }
 
   // A value in the table of events that narrows the list to it; the row
@@ -1004,84 +1340,51 @@
 
   const FIELD_LABELS = { principal: "event.principal", source: "event.service", name: "event.name", region: "event.region", ip: "event.ip", error: "event.error" };
 
-  function fieldChips() {
-    const fields = Object.entries(state.eventFilter.fields);
-    if (!filtering()) return null;
-    return el("div", { class: "chips" }, [
-      ...fields.map(([name, value]) => el("span", { class: "chip" }, [
-        el("span", { class: "muted" }, t(FIELD_LABELS[name]) + ": "),
-        el("span", { class: "mono" }, value),
-        el("button", {
-          type: "button",
-          class: "chip-remove",
-          "aria-label": t("trail.removeFilter", { field: t(FIELD_LABELS[name]) }),
-          onclick: () => {
-            const next = { ...state.eventFilter.fields };
-            delete next[name];
-            state.eventFilter.fields = next;
-            reloadEvents();
-          },
-        }, "×"),
-      ])),
-      el("button", {
-        type: "button",
-        class: "link-button small",
-        onclick: () => {
-          state.eventFilter = { ...state.eventFilter, text: "", errors: false, writes: false, fields: {} };
-          reloadEvents();
-        },
-      }, t("trail.clearFilter")),
-    ]);
+  // The counters of the days of the period together; null without any.
+  function periodCounters(first, last) {
+    const days = state.days.filter((item) => item.day >= first && item.day <= last);
+    if (!days.length) return null;
+    const total = { events: 0, writes: 0, errors: 0, signins: 0 };
+    ["principals", "sources", "changes", "error_codes", "regions"].forEach((name) => { total[name] = {}; });
+    days.forEach((item) => Object.keys(total).forEach((name) => {
+      if (typeof total[name] === "number") total[name] += Number(item[name] || 0);
+      else Object.entries(item[name] || {}).forEach(([key, value]) => { total[name][key] = (total[name][key] || 0) + Number(value); });
+    }));
+    return total;
   }
 
   function trailView() {
-    const day = state.day;
-    const counters = state.days.find((item) => item.day === day) || {};
-    const head = el("div", { class: "toolbar" }, [
-      el("button", { type: "button", class: "ghost", "aria-label": t("trail.previous"), onclick: () => go("trail", addDays(day, -1)) }, "←"),
-      el("input", { type: "date", value: day, max: today(), "aria-label": t("trail.day"), onchange: (event) => event.target.value && go("trail", event.target.value) }),
-      el("button", { type: "button", class: "ghost", "aria-label": t("trail.next"), disabled: day >= today(), onclick: () => go("trail", addDays(day, 1)) }, "→"),
-      el("span", { class: "muted small" }, t("trail.utc")),
-    ]);
-    const filter = state.eventFilter;
-    // With a filter the numbers of the day are those it keeps.
+    const from = state.trailFrom;
+    const to = state.trailTo;
+    const several = from !== to;
+    const counters = periodCounters(from, to) || {};
+    const [first, last] = chartDays(from, to);
+    const head = periodToolbar("trail", from, to, { most: MAX_DAYS });
+    // With a filter the numbers of the period are those it keeps.
     const summary = state.summary;
     const numbers = summary ? summary.day : counters;
     const shown = state.events;
-    const search = el("input", {
-      type: "search",
-      value: filter.text,
-      placeholder: t("trail.filter"),
-      "aria-label": t("trail.filter"),
-      oninput: (event) => {
-        filter.text = event.target.value;
-        reloadSoon();
-      },
-    });
-    const check = (key, label) => el("label", { class: "check" }, [el("input", {
-      type: "checkbox",
-      checked: filter[key],
-      onchange: (event) => {
-        filter[key] = event.target.checked;
-        reloadEvents();
-      },
-    }), label]);
     const value = (key) => (numbers ? number(numbers[key]) : "—");
-    const sub = summary ? t(numbers ? "trail.filtered" : "trail.noCombos") : null;
+    const sub = summary ? t(numbers ? "trail.filtered" : several ? "traffic.noCombos" : "trail.noCombos") : null;
     return [
       head,
-      el("div", { class: "panel filters" }, [
-        el("div", { class: "events-tools" }, [search, check("writes", t("trail.onlyChanges")), check("errors", t("trail.onlyErrors"))]),
-        fieldChips(),
-        el("p", { class: "hint" }, t("trail.filterHint")),
-      ]),
+      filterPanel(state.eventFilter, {
+        placeholder: t("trail.filter"),
+        checks: [["writes", t("trail.onlyChanges")], ["errors", t("trail.onlyErrors")]],
+        label: (name) => t(FIELD_LABELS[name]),
+        reload: reloadEvents,
+        hint: t("trail.filterHint"),
+      }),
       el("div", { class: "tiles" }, [
         tile(t("trail.events"), value("events"), sub, summary ? "picked" : ""),
         tile(t("trail.changes"), value("writes"), sub, summary ? "picked" : ""),
         tile(t("trail.errors"), value("errors"), sub, summary ? "picked" : numbers && numbers.errors ? "warn" : ""),
         tile(t("trail.signins"), value("signins"), sub, summary ? "picked" : ""),
       ]),
-      section(t("trail.chart"), trailChart(state.days, addDays(day, -13), day, summary)),
+      periodSection(t("trail.chart"), trailChart(state.days, first, last, summary, {
+        select: (start, end) => goPeriod("trail", start, end, MAX_DAYS),
+        selected: [from, to],
+      })),
       el("div", { class: "columns" }, [
         topList(t("trail.principals"), numbers && numbers.principals, "principals"),
         topList(t("trail.sources"), numbers && numbers.sources, "sources"),
@@ -1096,14 +1399,14 @@
           el("thead", {}, el("tr", {}, [["time", t("event.time")], ["name", t("event.name")], ["principal", t("event.principal")],
             ["region", t("event.region")], ["ip", t("event.ip")], ["error", t("event.error")]].map(([key, label]) => sortHeader(key, label)))),
           el("tbody", {}, sortEvents(shown).map((event) => el("tr", { tabindex: "0", class: event.error ? "failed" : "", onclick: () => showEvent(event), onkeydown: (key) => key.key === "Enter" && showEvent(event) }, [
-            el("td", { class: "mono" }, clock(event.time)),
+            el("td", { class: "mono" }, several ? when(event.time) : clock(event.time)),
             el("td", {}, [pickCell("name", event.name, "mono"), " ", pickCell("source", event.source, "muted small")]),
             el("td", { class: "principal" }, pickCell("principal", event.principal)),
             el("td", {}, pickCell("region", event.region)),
             el("td", {}, pickCell("ip", event.ip, "mono")),
             el("td", {}, pickCell("error", event.error, "status-bad")),
           ]))),
-        ])) : el("p", { class: "muted" }, t(filtering() ? "trail.noEventsFiltered" : "trail.noEvents")),
+        ])) : el("p", { class: "muted" }, t(filtering() ? "trail.noEventsFiltered" : several ? "trail.noEventsPeriod" : "trail.noEvents")),
         state.eventsCursor ? el("div", { class: "actions" }, el("button", { type: "button", class: "ghost", onclick: moreEvents }, t("trail.more"))) : null,
       ]),
     ];
@@ -1143,7 +1446,12 @@
 
   // Traffic ----------------------------------------------------------------
   // The access logs of the sites (CloudFront) and of the buckets read without
-  // it (S3), a source at a time: the day and the 14 days to it.
+  // it (S3), a source at a time, for a period: a day, with the chart of the
+  // 14 days to it, or several, with the chart of those days.
+
+  function trafficChartDays() {
+    return chartDays(state.trafficFrom, state.trafficTo);
+  }
 
   async function loadTraffic() {
     state.trafficSources = (await api("/traffic")).sources || [];
@@ -1151,15 +1459,53 @@
       state.trafficSource = (state.trafficSources[0] || {}).source || "";
     }
     state.trafficCounts = null;
+    state.trafficSummary = null;
     if (!state.trafficSource) return;
     const source = encodeURIComponent(state.trafficSource);
-    const [days, day] = await Promise.all([
-      api(`/traffic/days?source=${source}&from=${addDays(state.trafficDay, -13)}&to=${state.trafficDay}`),
-      api(`/traffic/day?source=${source}&day=${state.trafficDay}`),
+    const [first, last] = trafficChartDays();
+    const [days, period, summary] = await Promise.all([
+      api(`/traffic/days?source=${source}&from=${first}&to=${last}`),
+      api(`/traffic/day?source=${source}&from=${state.trafficFrom}&to=${state.trafficTo}`),
+      loadTrafficSummary(),
     ]);
     state.trafficDays = days.days || {};
-    state.trafficCounts = day.counts;
+    state.trafficCounts = period.counts;
+    state.trafficSummary = summary;
   }
+
+  // What the filter keeps: by day of the chart, and the period with its
+  // lists; null without a filter.
+  async function loadTrafficSummary() {
+    if (!state.trafficSource || !isFiltering(state.trafficFilter)) return null;
+    const [first, last] = trafficChartDays();
+    const params = filterQuery(state.trafficFilter);
+    params.set("source", state.trafficSource);
+    params.set("from", first);
+    params.set("to", last);
+    params.set("start", state.trafficFrom);
+    params.set("end", state.trafficTo);
+    return api("/traffic/summary?" + params);
+  }
+
+  async function reloadTraffic() {
+    try {
+      state.trafficSummary = await loadTrafficSummary();
+    } catch (error) {
+      toast(error.message);
+    }
+    renderKeepingSearch();
+  }
+
+  // A list of the traffic counts the values of one field of the requests.
+  const TRAFFIC_LISTS = {
+    paths: "path", statuses: "status", methods: "method", requesters: "requester", results: "result", errors: "error",
+    countries: "country", ips: "ip", agents: "agent", referrers: "referrer", hours: "hour",
+  };
+  const TRAFFIC_LABELS = {
+    path: "traffic.field.path", status: "traffic.field.status", method: "traffic.field.method", requester: "traffic.field.requester",
+    result: "traffic.field.result", error: "traffic.field.error", country: "traffic.field.country", ip: "traffic.field.ip",
+    agent: "traffic.field.agent", referrer: "traffic.field.referrer", hour: "traffic.field.hour",
+  };
 
   function sourceName(source) {
     const [kind, name] = source.split(/\/(.*)/);
@@ -1177,77 +1523,100 @@
     return `${new Intl.NumberFormat(language, { maximumFractionDigits: unit ? 1 : 0 }).format(amount)} ${units[unit]}`;
   }
 
-  function trafficChart(first, last) {
+  function trafficChart(first, last, summary, options) {
     const labels = [];
     for (let day = first; day <= last; day = addDays(day, 1)) labels.push(day);
     const days = state.trafficDays;
+    // With a filter, the requests it keeps by day and the rest; a day before
+    // the combinations has no data.
+    const found = summary && ((day) => (summary.days[day] ? Number(summary.days[day].requests || 0) : null));
     return charts.columns({
       labels,
-      series: [{ key: "ok", label: t("traffic.ok") }, { key: "s4xx", label: t("traffic.client") }, { key: "s5xx", label: t("traffic.server") }],
+      series: found
+        ? [{ key: "found", label: filterLabel(state.trafficFilter) }, { key: "rest", label: t("traffic.otherRequests"), other: true }]
+        : [{ key: "ok", label: t("traffic.ok") }, { key: "s4xx", label: t("traffic.client") }, { key: "s5xx", label: t("traffic.server") }],
       value: (day, key) => {
         const item = days[day];
         if (!item) return 0;
+        if (key === "found") return found(day) || 0;
+        if (key === "rest") return found(day) === null ? 0 : Math.max(0, Number(item.requests) - found(day));
         if (key === "ok") return Math.max(0, Number(item.requests) - Number(item.s4xx) - Number(item.s5xx));
         return Number(item[key] || 0);
       },
       format: (amount) => number(Math.round(amount)),
       tick: (day) => dayName(day, "short"),
       title: (day) => dayName(day),
-      extra: (day) => (days[day] ? t("traffic.dataSent", { data: bytes(days[day].bytes) }) : t("traffic.noDay")),
+      extra: (day) => (found && days[day] && found(day) === null ? t("trail.noCombos")
+        : days[day] ? t("traffic.dataSent", { data: bytes(days[day].bytes) }) : t("traffic.noDay")),
       totalLabel: t("chart.total"),
       label: t("traffic.chart"),
       height: 160,
-      key: "traffic",
+      key: found ? "traffic-found" : "traffic",
       legendTitle: t("chart.legendHint"),
+      ...(options || {}),
     });
   }
 
   function trafficView() {
-    const day = state.trafficDay;
     const sources = state.trafficSources;
     if (sources === null) return [loading()];
     if (!sources.length) return [el("p", { class: "muted panel" }, t("traffic.none"))];
     const s3 = state.trafficSource.startsWith("s3/");
-    const head = el("div", { class: "toolbar" }, [
-      el("select", {
-        "aria-label": t("traffic.source"),
-        onchange: (event) => {
-          state.trafficSource = event.target.value;
-          show();
-        },
-      }, sources.map((item) => el("option", { value: item.source, selected: item.source === state.trafficSource }, sourceName(item.source)))),
-      el("button", { type: "button", class: "ghost", "aria-label": t("trail.previous"), onclick: () => go("traffic", addDays(day, -1)) }, "←"),
-      el("input", { type: "date", value: day, max: today(), "aria-label": t("trail.day"), onchange: (event) => event.target.value && go("traffic", event.target.value) }),
-      el("button", { type: "button", class: "ghost", "aria-label": t("trail.next"), disabled: day >= today(), onclick: () => go("traffic", addDays(day, 1)) }, "→"),
-      el("span", { class: "muted small" }, t("trail.utc")),
-    ]);
-    const counts = state.trafficCounts;
+    const filter = state.trafficFilter;
+    // With a filter, the numbers and the lists are what it keeps.
+    const summary = state.trafficSummary;
+    const counts = summary ? summary.counts : state.trafficCounts;
     const value = (key, format) => (counts ? (format || number)(counts[key]) : "—");
     const requests = counts ? Number(counts.requests) : 0;
-    const list = (title, key, nameOf) => section(title, shareTable(counts && counts[key], null, nameOf, 10));
+    const sub = summary ? t(counts ? "trail.filtered" : "traffic.noCombos") : null;
+    const tone = (warn) => (summary ? "picked" : warn ? "warn" : "");
+    const list = (title, key, nameOf) => pickList(title, counts && counts[key], filter, (value) => ({ [TRAFFIC_LISTS[key]]: value }), reloadTraffic,
+      { nameOf, limit: 10 });
+    const resultName = (key) => (t("traffic.result." + key) === "traffic.result." + key ? key : t("traffic.result." + key));
+    const [first, last] = trafficChartDays();
     return [
-      head,
+      periodToolbar("traffic", state.trafficFrom, state.trafficTo, {
+        most: MAX_DAYS,
+        before: el("select", {
+          "aria-label": t("traffic.source"),
+          onchange: (event) => {
+            state.trafficSource = event.target.value;
+            clearFilter(state.trafficFilter);
+            show();
+          },
+        }, sources.map((item) => el("option", { value: item.source, selected: item.source === state.trafficSource }, sourceName(item.source)))),
+      }),
       el("p", { class: "hint" }, t(s3 ? "traffic.hintS3" : "traffic.hintCloudFront")),
+      filterPanel(filter, {
+        placeholder: t("traffic.filter"),
+        checks: [["errors", t("traffic.onlyErrors")]],
+        label: (name) => t(TRAFFIC_LABELS[name]),
+        reload: reloadTraffic,
+        hint: t("traffic.filterHint"),
+      }),
       el("div", { class: "tiles" }, [
-        tile(t("traffic.requests"), value("requests")),
-        tile(t("traffic.data"), value("bytes", bytes)),
-        tile(t("traffic.client"), value("s4xx"), null, counts && counts.s4xx ? "warn" : ""),
-        tile(t("traffic.server"), value("s5xx"), null, counts && counts.s5xx ? "warn" : ""),
-        s3 ? tile(t("traffic.avgTime"), requests ? `${number(Math.round(counts.time_ms / requests))} ms` : "—")
-          : tile(t("traffic.hitRate"), requests ? `${Math.round((counts.hits / requests) * 100)}%` : "—"),
+        tile(t("traffic.requests"), value("requests"), sub, tone()),
+        tile(t("traffic.data"), value("bytes", bytes), sub, tone()),
+        tile(t("traffic.client"), value("s4xx"), sub, tone(counts && counts.s4xx)),
+        tile(t("traffic.server"), value("s5xx"), sub, tone(counts && counts.s5xx)),
+        s3 ? tile(t("traffic.avgTime"), requests ? `${number(Math.round(counts.time_ms / requests))} ms` : "—", sub, tone())
+          : tile(t("traffic.hitRate"), requests ? `${Math.round((counts.hits / requests) * 100)}%` : "—", sub, tone()),
       ]),
-      section(t("traffic.chart"), trafficChart(addDays(day, -13), day)),
+      periodSection(t("traffic.chart"), trafficChart(first, last, summary, {
+        select: (start, end) => goPeriod("traffic", start, end, MAX_DAYS),
+        selected: [state.trafficFrom, state.trafficTo],
+      })),
       counts ? el("div", { class: "columns" }, [
         list(t(s3 ? "traffic.keys" : "traffic.paths"), "paths"),
         list(t("traffic.statuses"), "statuses"),
         list(t(s3 ? "traffic.operations" : "traffic.methods"), "methods"),
-        s3 ? list(t("traffic.requesters"), "requesters") : list(t("traffic.results"), "results", (key) => t("traffic.result." + key) === "traffic.result." + key ? key : t("traffic.result." + key)),
+        s3 ? list(t("traffic.requesters"), "requesters") : list(t("traffic.results"), "results", resultName),
         s3 ? list(t("traffic.errors"), "errors") : list(t("traffic.countries"), "countries"),
         list(t("traffic.ips"), "ips"),
         list(t("traffic.agents"), "agents"),
         list(t("traffic.referrers"), "referrers"),
         list(t("traffic.hours"), "hours", (key) => `${key}:00`),
-      ]) : el("p", { class: "muted panel" }, t("traffic.noDay")),
+      ]) : el("p", { class: "muted panel" }, t(summary ? "traffic.noCombos" : state.trafficFrom === state.trafficTo ? "traffic.noDay" : "traffic.noPeriod")),
     ];
   }
 
@@ -1256,6 +1625,7 @@
   async function loadFindings(fresh) {
     const params = new URLSearchParams();
     if (state.severity) params.set("severity", state.severity);
+    if (state.findingRule) params.set("rule", state.findingRule);
     if (!fresh && state.findingsCursor) params.set("cursor", state.findingsCursor);
     const page = await api("/findings?" + params.toString());
     state.findings = (fresh ? [] : state.findings).concat(page.items || []);
@@ -1291,21 +1661,52 @@
     ]));
   }
 
+  async function reloadFindings() {
+    try {
+      await loadFindings(true);
+    } catch (error) {
+      toast(error.message);
+    }
+    render();
+  }
+
+  // Administrators: every open finding of the rule, of the severity or all
+  // of them, acknowledged at once, those not loaded yet too.
+  async function acknowledgeAll(rule, severity) {
+    const question = rule ? t("findings.ackRuleConfirm", { rule: t("rule." + rule) })
+      : severity ? t("findings.ackSeverityConfirm", { severity: t("severity." + severity) }) : t("findings.ackAllConfirm");
+    if (!window.confirm(question)) return false;
+    try {
+      const done = await api("/findings/ack", { method: "POST", body: { rule: rule || "", severity: severity || "" } });
+      toast(t("findings.ackedCount", { count: done.acked }));
+    } catch (error) {
+      toast(error.message);
+      return false;
+    }
+    // The findings, or the overview the dialog was opened from, read again.
+    show();
+    return true;
+  }
+
   function findingsView() {
+    const open = state.findings.filter((item) => !item.ack).length;
     const filters = el("div", { class: "toolbar" }, [
       el("div", { class: "seg" }, [["", t("findings.all")], ["critical", t("severity.critical")], ["warning", t("severity.warning")]].map(([value, label]) => el("button", {
         type: "button",
         class: state.severity === value ? "active" : "",
-        onclick: async () => {
+        onclick: () => {
           state.severity = value;
-          try {
-            await loadFindings(true);
-          } catch (error) {
-            toast(error.message);
-          }
-          render();
+          reloadFindings();
         },
       }, label))),
+      el("select", {
+        "aria-label": t("findings.type"),
+        onchange: (event) => {
+          state.findingRule = event.target.value;
+          reloadFindings();
+        },
+      }, [el("option", { value: "" }, t("findings.allTypes")), ...["trail", "cost"].map((source) => el("optgroup", { label: t("rules.source." + source) },
+        state.me.rules.filter((rule) => rule.source === source).map((rule) => el("option", { value: rule.id, selected: rule.id === state.findingRule }, t("rule." + rule.id)))))]),
       el("label", { class: "check" }, [el("input", {
         type: "checkbox",
         checked: state.openOnly,
@@ -1315,6 +1716,15 @@
         },
       }), t("findings.openOnly")]),
       el("button", { type: "button", class: "ghost", onclick: () => showRulesInfo() }, t("findings.rules")),
+      state.me.admin ? el("button", {
+        type: "button",
+        class: "ghost",
+        // The open findings not loaded yet are acknowledged too; the button
+        // waits only when none of the loaded ones is open and none is left.
+        disabled: !open && !state.findingsCursor,
+        onclick: () => acknowledgeAll(state.findingRule, state.severity),
+      }, t(state.findingRule ? "findings.ackAllRule" : state.severity ? "findings.ackAllSeverity" : "findings.ackAll",
+        { rule: state.findingRule ? t("rule." + state.findingRule) : "", severity: state.severity ? t("severity." + state.severity) : "" })) : null,
     ]);
     const items = state.findings.filter((item) => !state.openOnly || !item.ack);
     return [
@@ -1379,6 +1789,13 @@
             }
           },
         }, t(item.ack ? "findings.reopen" : "findings.ack")) : null,
+        state.me.admin && !item.ack ? el("button", {
+          type: "button",
+          class: "ghost",
+          onclick: async () => {
+            if (await acknowledgeAll(item.rule)) box.close();
+          },
+        }, t("findings.ackType")) : null,
       ]),
     ]);
     draw();
@@ -1393,7 +1810,8 @@
       ...["trail", "cost"].map((source) => el("div", {}, [
         el("h3", {}, t("rules.source." + source)),
         el("ul", { class: "rules" }, state.me.rules.filter((rule) => rule.source === source).map((rule) => el("li", {}, [
-          severityBadge(rule.severity), " ", el("strong", {}, t("rule." + rule.id)), el("div", { class: "hint" }, t("ruleHint." + rule.id)),
+          severityBadge(rule.severity), " ", el("strong", {}, t("rule." + rule.id)), " ", infoButton(ruleInfo(rule.id, state.me.rule_params || {})),
+          el("div", { class: "hint" }, t("ruleHint." + rule.id)),
         ]))),
       ])),
     ]);
@@ -1405,7 +1823,8 @@
     const sso = await viaSso();
     // Visitors of the demo share one account: none may change its password or
     // turn on two-factor authentication for the others.
-    const sections = sso ? [["sso", t("sso.title")]] : config.demo ? [] : [["password", t("password.title")], ["mfa", t("mfa.title")]];
+    // The password and two-factor authentication share one tab.
+    const sections = sso ? [["sso", t("sso.title")]] : config.demo ? [] : [["security", t("security.title")]];
     sections.push(["language", t("language.title")], ["mail", t("mail.title")]);
     // The demo reads no account, so it has nothing to load from S3.
     if (state.me.admin) sections.push(["rules", t("rules.title")], ...(state.me.demo ? [] : [["backfill", t("backfill.title")]]), ["users", t("users.title")]);
@@ -1442,9 +1861,8 @@
         },
       }, label)));
       body.replaceChildren();
-      if (current === "password") body.append(passwordForm());
+      if (current === "security") showSecurity(body);
       else if (current === "sso") body.append(el("p", {}, t("sso.text")));
-      else if (current === "mfa") showMfa(body);
       else if (current === "mail") showMail(body);
       else if (current === "rules") showRules(body);
       else if (current === "backfill") showBackfill(body);
@@ -1537,7 +1955,8 @@
             onchange: (event) => (event.target.checked ? muted.delete(rule.id) : muted.add(rule.id)),
           }),
           severityBadge(rule.severity),
-          el("span", {}, [t("rule." + rule.id), el("span", { class: "hint" }, " — " + t("ruleHint." + rule.id))]),
+          el("span", {}, [t("rule." + rule.id), " ", infoButton(ruleInfo(rule.id, data.params || {})),
+            el("span", { class: "hint" }, " — " + t("ruleHint." + rule.id))]),
         ])),
       ])),
       el("label", {}, [t("rules.regions"), regions]),
@@ -1816,6 +2235,15 @@
       error,
     ]);
     return form;
+  }
+
+  function showSecurity(part) {
+    const mfa = el("div");
+    part.replaceChildren(
+      el("section", { class: "settings-group" }, [el("h3", {}, t("password.title")), passwordForm()]),
+      el("section", { class: "settings-group" }, [el("h3", {}, t("mfa.title")), mfa]),
+    );
+    showMfa(mfa);
   }
 
   // Two-factor sign-in with an authenticator app (TOTP): Cognito gives a

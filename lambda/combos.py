@@ -15,8 +15,8 @@ error code, address and kind (r: read, w: change, s: sign-in).
   read both ways, counts once; then it deletes them.
 - summary() counts what a filter keeps: the values clicked on the page, all
   of them at once, only changes, only errors and a text that any field may
-  hold; for the chart a total per day, and for one day the tiles and the
-  lists of the page. A day before the combinations existed has no data.
+  hold; for the chart a total per day, and for the period of the page (a
+  day or more) the tiles and the lists. A day before the combinations existed has no data.
 """
 
 import os
@@ -120,38 +120,47 @@ def split(name):
     return dict(zip(FIELDS, values + [""] * (len(FIELDS) - len(values))))
 
 
-def summary(first, last, day, keep):
+def summary(first, last, start, end, keep):
     """Per day of first…last the calls a filter keeps (None: no data); for
-    day also the tiles and the lists of the page."""
-    days, detail = {}, None
-    current = last
-    while current >= first:
+    the period start…end also the tiles and the lists of the page (None: no
+    data on any of its days)."""
+    days, any_day = {}, False
+    period = {"events": 0, "writes": 0, "errors": 0, "signins": 0}
+    lists = {"principals": Counter(), "sources": Counter(), "changes": Counter(), "error_codes": Counter(), "regions": Counter()}
+    current, lowest = max(last, end), min(first, start)
+    while current >= lowest:
+        shown, inside = first <= current <= last, start <= current <= end
         total = read(current)
         if total is None:
-            days[current] = None
-        else:
-            found = {"events": 0, "writes": 0, "errors": 0, "signins": 0}
-            lists = {"principals": Counter(), "sources": Counter(), "changes": Counter(), "error_codes": Counter(), "regions": Counter()}
-            for name, amount in total.items():
-                parts = split(name)
-                if not keep(parts):
-                    continue
-                found["events"] += amount
-                found["writes"] += amount if parts["kind"] == "w" else 0
-                found["signins"] += amount if parts["kind"] == "s" else 0
-                found["errors"] += amount if parts["error"] else 0
-                if current == day:
-                    lists["principals"][parts["principal"] or "other"] += amount
-                    lists["sources"][parts["source"] or "other"] += amount
-                    lists["regions"][parts["region"] or "other"] += amount
-                    if parts["error"]:
-                        lists["error_codes"][parts["error"]] += amount
-                    if parts["kind"] == "w" and not parts["error"]:
-                        lists["changes"][f"{parts['source']}:{parts['name']}"] += amount
+            if shown:
+                days[current] = None
+            current = common.days_before(current, 1)
+            continue
+        found = {"events": 0, "writes": 0, "errors": 0, "signins": 0}
+        for name, amount in total.items():
+            parts = split(name)
+            if not keep(parts):
+                continue
+            found["events"] += amount
+            found["writes"] += amount if parts["kind"] == "w" else 0
+            found["signins"] += amount if parts["kind"] == "s" else 0
+            found["errors"] += amount if parts["error"] else 0
+            if inside:
+                lists["principals"][parts["principal"] or "other"] += amount
+                lists["sources"][parts["source"] or "other"] += amount
+                lists["regions"][parts["region"] or "other"] += amount
+                if parts["error"]:
+                    lists["error_codes"][parts["error"]] += amount
+                if parts["kind"] == "w" and not parts["error"]:
+                    lists["changes"][f"{parts['source']}:{parts['name']}"] += amount
+        if shown:
             days[current] = found
-            if current == day:
-                detail = {**found, **{name: dict(counts.most_common(LIST_LIMIT)) for name, counts in lists.items()}}
+        if inside:
+            any_day = True
+            for name, amount in found.items():
+                period[name] += amount
         current = common.days_before(current, 1)
+    detail = {**period, **{name: dict(counts.most_common(LIST_LIMIT)) for name, counts in lists.items()}} if any_day else None
     return {"days": days, "day": detail}
 
 

@@ -28,7 +28,7 @@ provider "aws" {
 
 module "account" {
   source  = "Tozapid/account-serverless/aws"
-  version = "0.5.2"
+  version = "0.6.0"
 
   providers = {
     aws        = aws

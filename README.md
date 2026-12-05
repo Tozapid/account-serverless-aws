@@ -29,15 +29,16 @@ Everything a visitor may do works: the filters, the charts, the events and their
 - **CloudTrail**: every log file read when it arrives — counters of each day (calls, changes, errors, sign-ins; the busiest principals, services, regions, error codes and changes), the events worth showing (changes, errors, sign-ins, the root user, whatever a rule found) with their request for `event_days` (90), and the calls by combination of principal, service, event, region, error and address, which the filters count on.
 - **CloudTrail Insights**: an unusual rate of write calls or of API errors found by the trail is a finding, with the baseline, the rate seen, the duration and who made the most calls.
 - **Recommendations** of Cost Optimization Hub, from its Data Export: a table under Costs with the monthly savings, the effort, a restart and the project; one that saves at least `savings_min_usd` (1) a month is a finding.
-- **Traffic**: the access logs of the sites and buckets of the account from one bucket (`logs_bucket`) — CloudFront standard logs (v2) and S3 server access logs: per source and day the requests, data sent, errors, cache hits and average time, the busiest paths or keys, addresses, countries, clients, referrers, methods or operations, requesters and error codes, and a chart of 14 days.
-- **Filters** of a day: a text, only changes, only errors, and values clicked in the lists of the day or in the table of events, all at once; the tiles, lists and the chart of the days show what the filter keeps, reads included.
-- **Findings** of 20 rules, critical or warning; administrators turn rules off, set the regions where changes are expected and the principals no rule looks at (patterns such as `role/Terraform/*`), and acknowledge findings.
+- **Traffic**: the access logs of the sites and buckets of the account from one bucket (`logs_bucket`) — CloudFront standard logs (v2) and S3 server access logs: per source and period (a day, 7, 30 or 90 days, or any days up to 92) the requests, data sent, errors, cache hits and average time, the busiest paths or keys, addresses, countries, clients, referrers, methods or operations, requesters and error codes, and a chart of the days.
+- **Periods**: CloudTrail, the traffic and the costs show a day, the last 7, 30 or 90 days, a month of the reports or any days; a drag over a chart picks them.
+- **Filters** of a period of CloudTrail, of a period of the traffic and of a month of the costs: a text, a switch or two (only changes, only errors), and values clicked in the lists or in the table of events, all at once; the tiles, lists and the chart show what the filter keeps.
+- **Findings** of 20 rules, critical or warning; administrators turn rules off, set the regions where changes are expected and the principals no rule looks at (patterns such as `role/Terraform/*`), and acknowledge findings, one at a time or all the open ones of a type or a severity. The (i) next to a rule says what exactly it looks for.
 - **Mails** through SES: critical findings at once (the same rule and principal at most once an hour), a daily digest of the costs, budgets, the day of CloudTrail and the findings; each user picks theirs, in the language of their page.
 - **Load from S3**: an administrator reads any days of the CloudTrail logs and the cost reports of their months again — what arrived before the stack, or after the events expired — and keeps them for as long as they say. A day read again replaces what was there, so nothing counts twice; it makes no findings and no mails.
 - **Sign-in through AWS SSO**, optional: IAM Identity Center as a SAML identity provider of the user pool, a button on the sign-in page and a tile in the AWS access portal; administrators by their groups in Identity Center, looked up at every token.
 - **Charts** in SVG: a click on the legend hides or shows a series, a double click shows it alone.
 - **Version**: Settings → Version shows the version of the site and the releases of this repository that came after it.
-- **Account**: two-factor authentication with an authenticator app (TOTP), password change; the page and the mails in English, Russian, French and Italian.
+- **Account**: password change and two-factor authentication with an authenticator app (TOTP), in one tab; the page and the mails in English, Russian, French and Italian.
 
 ## How it works
 
@@ -89,7 +90,7 @@ Each log file also writes a small item of the combinations of its calls (`pk = C
 
 ### Insights, recommendations and traffic
 
-CloudTrail Insights writes under `CloudTrail-Insight/` of the trail's bucket; the start of an insight is a finding. The Data Export of the recommendations writes like the cost report, under `coh_prefix`; its manifest makes the function replace the recommendations (`pk = RECOMMENDATIONS`) and find those worth `savings_min_usd` a month, once each. An access log in `logs_bucket` — `cloudfront/<site>/…` or `s3/<account>/<region>/<bucket>/…` — writes the counts of its requests by day in a small item of its own (`pk = TRAFFIC#<source>#<day>`), which the daily job folds into one item a day, as for the filters of CloudTrail.
+CloudTrail Insights writes under `CloudTrail-Insight/` of the trail's bucket; the start of an insight is a finding. The Data Export of the recommendations writes like the cost report, under `coh_prefix`; its manifest makes the function replace the recommendations (`pk = RECOMMENDATIONS`) and find those worth `savings_min_usd` a month, once each. An access log in `logs_bucket` — `cloudfront/<site>/…` or `s3/<account>/<region>/<bucket>/…` — writes the counts of its requests by day in a small item of its own (`pk = TRAFFIC#<source>#<day>`), which the daily job folds into one item a day, as for the filters of CloudTrail. The requests are also counted by combination of path, status, method, address, country, client, referrer, cache result, requester, error code and hour, packed in the same items (`sk = COMBOS` for a folded day), for the filters of the traffic; the lines of a cost report likewise by day, service, region, project, line type and usage type (`pk = COSTCOMBOS`).
 
 ### Load from S3
 
@@ -102,7 +103,7 @@ The root of this repository is the module, published in the Terraform Registry a
 ```hcl
 module "account" {
   source  = "Tozapid/account-serverless/aws"
-  version = "0.5.2"
+  version = "0.6.0"
 
   providers = {
     aws        = aws
@@ -215,12 +216,14 @@ The page and the API are one: `/api/*` with the Cognito token of the user.
 | `GET /api/costs`, `GET /api/costs/<YYYY-MM>` | The months; the sums of one |
 | `GET /api/budgets` | The budgets |
 | `GET /api/trail/days?from=&to=` | The counters of up to 92 days |
-| `GET /api/trail/events?day=&cursor=&errors=1&writes=1&q=&principal=&source=&name=&region=&ip=&error=` | The events of a day, filtered |
-| `GET /api/trail/summary?from=&to=&day=` with the same filter | What the filter keeps, by day, and the lists of a day |
+| `GET /api/trail/events?day=` or `?from=&to=`, `&cursor=&errors=1&writes=1&q=&principal=&source=&name=&region=&ip=&error=` | The events of a day or a period, filtered |
+| `GET /api/trail/summary?from=&to=&start=&end=` with the same filter | What the filter keeps, by day, and the lists of the period |
 | `GET /api/trail/events/<day>/<id>` | One event with its request |
 | `GET /api/recommendations` | The recommendations of Cost Optimization Hub |
-| `GET /api/traffic`, `GET /api/traffic/days?source=&from=&to=`, `GET /api/traffic/day?source=&day=` | The sources of the access logs; the totals of up to 92 days; the lists of a day |
-| `GET /api/findings?cursor=&severity=`, `PATCH /api/findings` | The findings; acknowledge one (administrators) |
+| `GET /api/costs/summary?from=&to=&q=&service=&region=&project=&kind=&usage=` | Up to 366 days of the costs as the filter keeps them (`/api/costs/<YYYY-MM>/summary` for a month) |
+| `GET /api/traffic`, `GET /api/traffic/days?source=&from=&to=`, `GET /api/traffic/day?source=&day=` or `&from=&to=` | The sources of the access logs; the totals of up to 92 days; the lists of a day or a period |
+| `GET /api/traffic/summary?source=&from=&to=&start=&end=&errors=1&q=` and any of `path`, `status`, `method`, `ip`, `country`, `agent`, `referrer`, `result`, `requester`, `error`, `hour` | What the filter keeps, by day, and the lists of the period |
+| `GET /api/findings?cursor=&severity=&rule=`, `PATCH /api/findings`, `POST /api/findings/ack` | The findings; acknowledge one, or all the open ones of a rule or a severity (administrators) |
 | `GET /api/rules`, `PUT /api/admin/settings` | The rules; their settings (administrators) |
 | `POST /api/admin/refresh` | Read the latest reports and the budgets again |
 | `GET`, `POST`, `DELETE /api/admin/backfill` | Load from S3 |

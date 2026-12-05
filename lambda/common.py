@@ -110,6 +110,59 @@ def top(counts, limit):
     return kept
 
 
+# Packed maps ----------------------------------------------------------------------------
+# The counts by combination of the traffic and the costs (traffic.py,
+# costs.py) are too many for a map of DynamoDB: they are kept as gzipped JSON
+# in a binary attribute, under PACK_BYTES so that the item fits.
+
+PACK_BYTES = 300_000
+
+
+def pack(counts):
+    import gzip
+    return gzip.compress(json.dumps(counts, separators=(",", ":"), ensure_ascii=False).encode("utf-8"), 6)
+
+
+def unpack(value):
+    """The map of pack(), from the bytes or the Binary of boto3; {} for none."""
+    if value is None:
+        return {}
+    import gzip
+    return json.loads(gzip.decompress(bytes(getattr(value, "value", value))).decode("utf-8"))
+
+
+def weight(value):
+    return abs(value[0] if isinstance(value, list) else value)
+
+
+def merge(counts, key, value):
+    """Adds a number, or a list of numbers, to the entry of key."""
+    if isinstance(value, list):
+        found = counts.setdefault(key, [0] * len(value))
+        for index, amount in enumerate(value):
+            found[index] += amount
+    else:
+        counts[key] = counts.get(key, 0) + value
+
+
+def fit(counts, fold, limit=PACK_BYTES):
+    """counts packed under limit bytes: while they are bigger, the rarer half
+    of the entries goes under coarser keys, fold(key), so that the totals
+    stay and only the far end of the details is lost."""
+    data = pack(counts)
+    keep = len(counts)
+    while len(data) > limit and keep > 1:
+        keep //= 2
+        ordered = sorted(counts.items(), key=lambda pair: weight(pair[1]), reverse=True)
+        folded = {}
+        for key, value in ordered[:keep]:
+            merge(folded, key, value)
+        for key, value in ordered[keep:]:
+            merge(folded, fold(key), value)
+        data = pack(folded)
+    return data
+
+
 # Table ----------------------------------------------------------------------------------
 
 def get(pk, sk):

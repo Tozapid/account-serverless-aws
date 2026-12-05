@@ -49,6 +49,10 @@
   // its text and gaps stay in real pixels. A click on a legend entry hides
   // or shows its series, a double click shows it alone; the axis follows
   // what is shown, and every series keeps its colour.
+  //
+  // With select(first, last), a drag over the columns picks the labels from
+  // the first to the last it went over, a click (or Enter) one of them;
+  // selected ([first, last]) marks the labels picked before.
   function columns(options) {
     const { labels } = options;
     // The colour of a series is its place in the whole list, so that hiding
@@ -132,7 +136,13 @@
     const slot = plotW / Math.max(1, labels.length);
     const barW = Math.max(3, Math.min(28, slot - 4));
 
-    const root = svg("svg", { class: "chart", width, height, viewBox: `0 0 ${width} ${height}`, role: "img", "aria-label": options.label || "" });
+    const root = svg("svg", { class: "chart" + (options.select ? " selectable" : ""), width, height, viewBox: `0 0 ${width} ${height}`, role: "img", "aria-label": options.label || "" });
+    // The picked labels, behind the columns.
+    const picked = options.selected && labels.map((label, index) => [label, index])
+      .filter(([label]) => label >= options.selected[0] && label <= options.selected[1]).map(([, index]) => index);
+    if (picked && picked.length && picked.length < labels.length) {
+      root.append(svg("rect", { class: "picked-band", x: pad.left + slot * picked[0], y: pad.top, width: slot * picked.length, height: plotH }));
+    }
     for (let i = 0; i <= 4; i += 1) {
       const amount = (max / 4) * i;
       root.append(svg("line", { class: "grid", x1: pad.left, x2: width - pad.right, y1: y(amount), y2: y(amount) }));
@@ -198,9 +208,63 @@
       hit.addEventListener("focus", show);
       hit.addEventListener("mouseleave", hide);
       hit.addEventListener("blur", hide);
+      if (options.select) {
+        hit.addEventListener("keydown", (event) => {
+          if (event.key === "Enter" || event.key === " ") {
+            event.preventDefault();
+            options.select(label, label);
+          }
+        });
+      }
       root.append(hit);
     });
+    if (options.select) selection(root, options, labels, pad, slot, plotH, tip);
     return root;
+  }
+
+  // A drag over the columns draws a band over them and picks their labels on
+  // release; a press and release on one column picks it.
+  function selection(root, options, labels, pad, slot, plotH, tip) {
+    const band = svg("rect", { class: "zoom-band hidden", y: pad.top, height: plotH });
+    root.append(band);
+    let start = null;
+    let end = null;
+    const at = (event) => {
+      const box = root.getBoundingClientRect();
+      const index = Math.floor((event.clientX - box.left - pad.left) / slot);
+      return Math.min(labels.length - 1, Math.max(0, index));
+    };
+    const paint = () => {
+      const low = Math.min(start, end);
+      band.setAttribute("x", pad.left + slot * low);
+      band.setAttribute("width", slot * (Math.abs(end - start) + 1));
+      band.classList.toggle("hidden", start === end);
+    };
+    root.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0) return;
+      const box = root.getBoundingClientRect();
+      if (event.clientX - box.left < pad.left || event.clientY - box.top > pad.top + plotH) return;
+      start = end = at(event);
+      root.setPointerCapture(event.pointerId);
+      paint();
+    });
+    root.addEventListener("pointermove", (event) => {
+      if (start === null) return;
+      end = at(event);
+      if (start !== end) tip.classList.add("hidden");
+      paint();
+    });
+    const finish = (event, cancel) => {
+      if (start === null) return;
+      const low = Math.min(start, end);
+      const high = Math.max(start, end);
+      start = end = null;
+      band.classList.add("hidden");
+      if (root.hasPointerCapture(event.pointerId)) root.releasePointerCapture(event.pointerId);
+      if (!cancel) options.select(labels[low], labels[high]);
+    };
+    root.addEventListener("pointerup", (event) => finish(event, false));
+    root.addEventListener("pointercancel", (event) => finish(event, true));
   }
 
   // The biggest keys of a map of numbers, at most SLOTS; the rest go into
