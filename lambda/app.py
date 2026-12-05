@@ -19,19 +19,27 @@ table with the made-up account of reset.py instead and reads nothing of the
 account it runs in.
 
 API: /me and the mails a user wants (/me/prefs); /overview; /costs (the
-months) and /costs/<YYYY-MM>; /budgets; /trail/days?from=&to= (counters),
-/trail/events?day=&cursor=&errors=1&writes=1&q= and any of
-principal, source, name, region, ip, error, /trail/summary?from=&to=&day= with
-the same filter, and /trail/events/<day>/<sk>;
-/findings?cursor=&severity=; /recommendations; /traffic (the sources),
-/traffic/days?source=&from=&to=, /traffic/day?source=&day=; /rules;
-/version. Administrators, the members
-of the Cognito group ADMIN_GROUP, also acknowledge findings
-(PATCH /findings), set the rules (/admin/settings), start "Refresh"
+months), /costs/<YYYY-MM>, /costs/summary?from=&to=&q= and any of service,
+region, project, kind, usage (the days of a period as a filter keeps them;
+/costs/<YYYY-MM>/summary for a month); /budgets;
+/trail/days?from=&to= (counters), /trail/events?day=&cursor=&errors=1&writes=1&q=
+and any of principal, source, name, region, ip, error (error=(none): the calls
+that worked),
+/trail/summary?from=&to=&start=&end= (or &day=) with the same filter, and
+/trail/events/<day>/<sk> (the events also take from=&to= for a period, and
+alerts=1 for those a rule found; each carries its findings); /findings?cursor=&severity=&rule=;
+/recommendations; /traffic (the sources), /traffic/days?source=&from=&to=,
+/traffic/day?source=&day= or &from=&to= (a period),
+/traffic/summary?source=&from=&to=&start=&end=&errors=1&q= and any of the
+fields of traffic.COMBO_FIELDS; /rules; /version. Administrators, the members
+of the Cognito group ADMIN_GROUP, also acknowledge findings, one
+(PATCH /findings) or all the open ones of a rule or a severity
+(POST /findings/ack), set the rules (/admin/settings), start "Refresh"
 (POST /admin/refresh), load a period from S3 again (/admin/backfill,
 backfill.py) and manage the accounts at /admin/users.
 """
 
+import base64
 import html.parser
 import json
 import os
@@ -63,11 +71,13 @@ PERIOD_RE = re.compile(r"\d{4}-\d{2}")
 REGION_RE = re.compile(r"[a-z]{2}(-[a-z]+)+-\d")
 PATTERN_RE = re.compile(r"[\w*?\-./:@|+=,]{1,200}")
 EVENTS_PAGE = 200
-EVENTS_READS = 10
+EVENTS_READS = 30
 # Fields of an event the list can be narrowed to.
 EVENT_FIELDS = ("principal", "source", "name", "region", "ip", "error")
 FINDINGS_PAGE = 100
+FINDINGS_READS = 10
 TRAIL_DAYS_MAX = 92
+COST_DAYS_MAX = 366
 
 ERRORS = {
     "not_found": "Not found",
@@ -80,7 +90,7 @@ ERRORS = {
     "bad_flag": "A switch must be on or off",
     "bad_day": "A day such as 2026-10-18 is needed",
     "bad_period": "A month such as 2026-10 is needed",
-    "bad_range": "At most 92 days, the first before the last",
+    "bad_range": "At most 92 days (366 of the costs), the first before the last",
     "bad_rule": "Unknown rule",
     "bad_region": "Unknown region",
     "bad_pattern": "Patterns: letters, digits and - _ . / : @ * ?, up to 200 characters, 50 at most",
@@ -186,7 +196,7 @@ def route(method, parts, event, me):
     admin = is_admin(event)
     if parts == ["me"] and method == "GET":
         return response(200, {"email": me, "admin": admin, "demo": demo(), "prefs": mail.prefs(me), "mail": bool(os.environ.get("SENDER")),
-                              "account": os.environ.get("ACCOUNT_ID", ""), "rules": rule_list(),
+                              "account": os.environ.get("ACCOUNT_ID", ""), "rules": rule_list(), "rule_params": rule_params(),
                               "sources": {"costs": bool(os.environ.get("REPORTS_BUCKET")), "trail": bool(os.environ.get("TRAIL_BUCKET"))}})
     if parts == ["me", "prefs"] and method == "PUT":
         return response(200, save_prefs(me, body_json(event)))
@@ -194,11 +204,17 @@ def route(method, parts, event, me):
         return response(200, overview())
     if parts == ["costs"] and method == "GET":
         return response(200, {"periods": [item["sk"] for item in common.query_all("COST")]})
+    if parts == ["costs", "summary"] and method == "GET":
+        return response(200, cost_summary(query_param(event, "from"), query_param(event, "to"), event))
     if len(parts) == 2 and parts[0] == "costs" and method == "GET":
         if not PERIOD_RE.fullmatch(parts[1]):
             raise ApiError(400, "bad_period")
         month = common.get("COST", parts[1])
         return response(200, public(month) if month else {"period": parts[1], "empty": True})
+    if len(parts) == 3 and parts[0] == "costs" and parts[2] == "summary" and method == "GET":
+        if not PERIOD_RE.fullmatch(parts[1]):
+            raise ApiError(400, "bad_period")
+        return response(200, cost_summary(parts[1] + "-01", costs.month_end(parts[1]), event))
     if parts == ["budgets"] and method == "GET":
         return response(200, common.get("BUDGETS", "SNAPSHOT") or {"budgets": []})
     if parts == ["trail", "days"] and method == "GET":
@@ -213,12 +229,15 @@ def route(method, parts, event, me):
         item = common.get("EVENTS#" + parts[2], parts[3])
         if not item:
             raise ApiError(404, "event_not_found")
-        return response(200, public(item))
+        return response(200, with_findings(public(item), event_findings(parts[2], parts[2])))
     if parts == ["findings"] and method == "GET":
-        return response(200, findings(query_param(event, "cursor"), query_param(event, "severity")))
+        return response(200, findings(query_param(event, "cursor"), query_param(event, "severity"), query_param(event, "rule")))
     if parts == ["findings"] and method == "PATCH":
         require(admin)
         return response(200, acknowledge(body_json(event), me))
+    if parts == ["findings", "ack"] and method == "POST":
+        require(admin)
+        return response(200, acknowledge_all(body_json(event), me))
     if parts == ["recommendations"] and method == "GET":
         return response(200, public(common.get("RECOMMENDATIONS", "SNAPSHOT") or {"items": [], "count": 0}))
     if parts == ["traffic"] and method == "GET":
@@ -227,8 +246,10 @@ def route(method, parts, event, me):
         return response(200, traffic_days(event))
     if parts == ["traffic", "day"] and method == "GET":
         return response(200, traffic_day(event))
+    if parts == ["traffic", "summary"] and method == "GET":
+        return response(200, traffic_summary(event))
     if parts == ["rules"] and method == "GET":
-        return response(200, {"rules": rule_list(), "settings": common.rules_settings()})
+        return response(200, {"rules": rule_list(), "settings": common.rules_settings(), "params": rule_params()})
     if parts == ["version"] and method == "GET":
         return response(200, version_info())
     if parts[:1] == ["admin"]:
@@ -244,6 +265,20 @@ def require(admin):
 
 def rule_list():
     return [{"id": rule, "severity": severity, "source": source} for rule, (severity, source) in rules.RULES.items()]
+
+
+def rule_params():
+    """The numbers the rules go by, for the page to say what each looks for."""
+    return {
+        "denied_threshold": trail.DENIED_THRESHOLD,
+        "learn_days": trail.LEARN_DAYS,
+        "spike_factor": float(os.environ.get("SPIKE_FACTOR", "2")),
+        "spike_min_usd": float(os.environ.get("SPIKE_MIN_USD", "0.5")),
+        "spike_days": costs.SPIKE_DAYS,
+        "spike_baseline": costs.SPIKE_MIN_BASELINE,
+        "savings_min_usd": float(os.environ.get("SAVINGS_MIN_USD", "1")),
+        "regions": common.rules_settings()["regions"],
+    }
 
 
 def public(item):
@@ -301,6 +336,7 @@ def filter_params(event):
 
 def event_filter(event):
     fields, errors_only, writes_only, text = filter_params(event)
+    fields = combos.wanted(fields)
     text = text.lower()
 
     def keep(item):
@@ -316,22 +352,69 @@ def event_filter(event):
 
 
 def trail_events(event):
-    day = query_param(event, "day") or common.day_of(common.now_utc())
-    if not DAY_RE.fullmatch(day):
+    """The events of a day (day=) or of the days from…to, newest first."""
+    day = query_param(event, "day")
+    last = query_param(event, "to") or day or common.day_of(common.now_utc())
+    first = query_param(event, "from") or day or last
+    if day and not DAY_RE.fullmatch(day):
         raise ApiError(400, "bad_day")
-    pk = "EVENTS#" + day
+    day_range(first, last)
     keep = event_filter(event)
+    alerts = event_findings(first, last)
+    if query_param(event, "alerts") == "1":
+        keep_fields = keep
+        keep = lambda item: item["sk"] in alerts and keep_fields(item)  # noqa: E731
 
-    # The table is read a page at a time; a narrow filter reads on until a page
-    # is full or EVENTS_READS pages are read, and the cursor goes on from there.
-    cursor = common.decode_cursor(query_param(event, "cursor"), pk)
+    # The table is read a page at a time, a day after the other; a narrow
+    # filter reads on until a page is full or EVENTS_READS pages are read, and
+    # the cursor (the day and the key in it) goes on from there.
+    current, key = events_cursor(query_param(event, "cursor"), first, last)
     found = []
     for _ in range(EVENTS_READS):
-        items, cursor = common.query(pk, desc=True, limit=EVENTS_PAGE, cursor=cursor)
+        items, key = common.query("EVENTS#" + current, desc=True, limit=EVENTS_PAGE, cursor=key)
         found += [item for item in items if keep(item)]
-        if not cursor or len(found) >= EVENTS_PAGE:
+        if not key:
+            if current <= first:
+                current = None
+                break
+            current = common.days_before(current, 1)
+        if len(found) >= EVENTS_PAGE:
             break
-    return {"day": day, "items": [public(item) for item in found], "next_cursor": common.encode_cursor(cursor)}
+    cursor = None
+    if current:
+        cursor = base64.urlsafe_b64encode(json.dumps({"day": current, "key": common.plain(key)}).encode("utf-8")).decode("ascii")
+    return {"from": first, "to": last, "items": [with_findings(public(item), alerts) for item in found], "next_cursor": cursor}
+
+
+def event_findings(first, last):
+    """The findings of the events of the days first…last, by the sk of their
+    event: what the rules found in a record, or a principal or a sign-in
+    address seen for the first time. Their sk begins with the time of the
+    record."""
+    found = {}
+    for item in common.query_all("FINDINGS", start=first, end=last + "T23:59:59Z~"):
+        if item.get("event_sk"):
+            found.setdefault(item["event_sk"], []).append(public(item))
+    return found
+
+
+def with_findings(item, alerts):
+    if item["sk"] in alerts:
+        item["findings"] = alerts[item["sk"]]
+    return item
+
+
+def events_cursor(value, first, last):
+    """The day to read and the key to go on from; the last day from its
+    start without a cursor, or with one of another period."""
+    try:
+        data = json.loads(base64.urlsafe_b64decode(value.encode("ascii"))) if value else {}
+    except (ValueError, TypeError):
+        data = {}
+    day = data.get("day") if isinstance(data, dict) else None
+    if not isinstance(day, str) or not DAY_RE.fullmatch(day) or not first <= day <= last:
+        return last, None
+    return day, common.decode_cursor(common.encode_cursor(data.get("key")), "EVENTS#" + day)
 
 
 def trail_summary(event):
@@ -339,16 +422,35 @@ def trail_summary(event):
     per day of from…to, and for day the tiles and the lists of the page."""
     last = query_param(event, "to") or common.day_of(common.now_utc())
     first = query_param(event, "from") or common.days_before(last, 13)
-    day = query_param(event, "day") or last
-    if not all(DAY_RE.fullmatch(value) for value in (first, last, day)) or first > last:
-        raise ApiError(400, "bad_range")
-    if (datetime.strptime(last, "%Y-%m-%d") - datetime.strptime(first, "%Y-%m-%d")).days >= TRAIL_DAYS_MAX:
-        raise ApiError(400, "bad_range")
+    day = query_param(event, "day")
+    start, end = query_param(event, "start") or day or last, query_param(event, "end") or day or last
+    day_range(first, last)
+    day_range(start, end)
+    day_range(min(first, start), max(last, end))
     fields, errors_only, writes_only, text = filter_params(event)
-    return combos.summary(first, last, day, combos.matcher(fields, errors_only, writes_only, text))
+    return combos.summary(first, last, start, end, combos.matcher(fields, errors_only, writes_only, text))
+
+
+# Costs ------------------------------------------------------------------------
+
+def cost_summary(first, last, event):
+    """The days first…last of the costs, up to COST_DAYS_MAX, as the filter
+    keeps them."""
+    day_range(first, last, COST_DAYS_MAX)
+    fields = {name: query_param(event, name)[:300] for name in costs.FILTER_FIELDS if query_param(event, name)}
+    text = query_param(event, "q")[:200]
+    return costs.summary(first, last, costs.matcher(fields, text), bool(fields or text))
 
 
 # Traffic ----------------------------------------------------------------------
+
+def day_range(first, last, most=TRAIL_DAYS_MAX):
+    """first…last, at most `most` days, the first before the last."""
+    if not DAY_RE.fullmatch(first) or not DAY_RE.fullmatch(last) or first > last:
+        raise ApiError(400, "bad_range")
+    if (datetime.strptime(last, "%Y-%m-%d") - datetime.strptime(first, "%Y-%m-%d")).days >= most:
+        raise ApiError(400, "bad_range")
+
 
 def traffic_source(event):
     source = query_param(event, "source")
@@ -361,29 +463,73 @@ def traffic_days(event):
     source = traffic_source(event)
     last = query_param(event, "to") or common.day_of(common.now_utc())
     first = query_param(event, "from") or common.days_before(last, 13)
-    if not DAY_RE.fullmatch(first) or not DAY_RE.fullmatch(last) or first > last:
-        raise ApiError(400, "bad_range")
-    if (datetime.strptime(last, "%Y-%m-%d") - datetime.strptime(first, "%Y-%m-%d")).days >= TRAIL_DAYS_MAX:
-        raise ApiError(400, "bad_range")
+    day_range(first, last)
     return {"source": source, "days": traffic.days(source, first, last)}
 
 
 def traffic_day(event):
+    """A day (day=) or a period (from=, to=) of a source."""
     source = traffic_source(event)
+    if query_param(event, "from") or query_param(event, "to"):
+        first, last = query_param(event, "from"), query_param(event, "to")
+        day_range(first, last)
+        return {"source": source, "from": first, "to": last, "counts": traffic.period(source, first, last)}
     day = query_param(event, "day") or common.day_of(common.now_utc())
     if not DAY_RE.fullmatch(day):
         raise ApiError(400, "bad_day")
     return {"source": source, "day": day, "counts": traffic.day(source, day)}
 
 
+def traffic_summary(event):
+    """What a filter keeps: per day of from…to (the chart), and the period
+    start…end (the tiles and the lists)."""
+    source = traffic_source(event)
+    last = query_param(event, "to") or common.day_of(common.now_utc())
+    first = query_param(event, "from") or common.days_before(last, 13)
+    start, end = query_param(event, "start") or first, query_param(event, "end") or last
+    day_range(first, last)
+    day_range(start, end)
+    day_range(min(first, start), max(last, end))
+    fields = {name: query_param(event, name)[:300] for name in traffic.COMBO_FIELDS if query_param(event, name)}
+    keep = traffic.matcher(fields, query_param(event, "errors") == "1", query_param(event, "q")[:200])
+    return {"source": source, **traffic.summary(source, first, last, start, end, keep)}
+
+
 # Findings ---------------------------------------------------------------------
 
-def findings(cursor, severity):
+def finding_filter(severity, rule):
+    """The findings of a severity, of a rule, or all of them."""
+    if rule and rule not in rules.RULES:
+        raise ApiError(400, "bad_rule")
+    return lambda item: (severity not in (rules.CRITICAL, rules.WARNING) or item["severity"] == severity) and (not rule or item["rule"] == rule)
+
+
+def findings(cursor, severity, rule=""):
+    keep = finding_filter(severity, rule)
+    # A filter that keeps few reads on until a page is full or FINDINGS_READS
+    # pages are read, and the cursor goes on from there.
     key = common.decode_cursor(cursor, "FINDINGS")
-    items, last = common.query("FINDINGS", desc=True, limit=FINDINGS_PAGE, cursor=key)
-    if severity in (rules.CRITICAL, rules.WARNING):
-        items = [item for item in items if item["severity"] == severity]
-    return {"items": [public(item) for item in items], "next_cursor": common.encode_cursor(last)}
+    found = []
+    for _ in range(FINDINGS_READS):
+        items, key = common.query("FINDINGS", desc=True, limit=FINDINGS_PAGE, cursor=key)
+        found += [item for item in items if keep(item)]
+        if not key or len(found) >= FINDINGS_PAGE:
+            break
+    return {"items": [public(item) for item in found], "next_cursor": common.encode_cursor(key)}
+
+
+def acknowledge_all(payload, me):
+    """Every open finding of a rule, of a severity or all of them: read."""
+    rule, severity = str(payload.get("rule") or ""), str(payload.get("severity") or "")
+    keep = finding_filter(severity, rule)
+    now, count = common.now_iso(), 0
+    with common.table().batch_writer() as batch:
+        for item in common.query_all("FINDINGS"):
+            if not item.get("ack") and keep(item):
+                item.update({"ack": True, "ack_by": me, "ack_at": now})
+                batch.put_item(Item=item)
+                count += 1
+    return {"acked": count, "rule": rule, "severity": severity}
 
 
 def acknowledge(payload, me):

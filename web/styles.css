@@ -440,6 +440,8 @@ p > .badge { margin-right: 6px; }
 
 .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
 .toolbar select, .toolbar input[type=date] { width: auto; }
+/* The period of the traffic: arrows around the first and the last day. */
+.toolbar .period { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .actions { display: flex; flex-wrap: wrap; gap: 8px; }
 
 .panel {
@@ -559,6 +561,14 @@ table.data .amount { text-align: right; white-space: nowrap; font-variant-numeri
 table.events tbody tr { cursor: pointer; }
 table.events tbody tr:hover, table.events tbody tr:focus-visible { background: var(--surface-2); }
 table.events tr.failed td:first-child { box-shadow: inset 3px 0 var(--danger); }
+/* An event a rule found: its findings as badges before the name. */
+table.events tr.alerted td:first-child { box-shadow: inset 3px 0 var(--warn); }
+table.events tr.alerted.failed td:first-child { box-shadow: inset 3px 0 var(--danger); }
+.alert-marks { display: inline-flex; flex-wrap: wrap; gap: 4px; margin-right: 6px; vertical-align: middle; }
+.alert-mark { border: 0; background: none; padding: 0; font: inherit; cursor: pointer; }
+.alert-mark .badge { font-size: 11px; }
+.alert-mark.done .badge { background: var(--surface-2); color: var(--muted); text-decoration: line-through; }
+.alert-mark:hover .badge, .alert-mark:focus-visible .badge { outline: 1px solid currentColor; }
 table.events .principal { overflow-wrap: anywhere; max-width: 280px; }
 table.events { min-width: 760px; }
 table.events td { font-size: 13px; }
@@ -568,6 +578,8 @@ table.events td { font-size: 13px; }
 table.data tr.pickable { cursor: pointer; }
 table.data tr.pickable:hover, table.data tr.pickable:focus-visible { background: var(--surface-2); }
 table.data tr.picked td { background: var(--accent-soft); }
+/* A row after the shares, such as the calls without an error. */
+table.data tr.extra td { border-top: 1px dashed var(--line-strong); color: var(--muted); }
 table.data tr.picked .name { color: var(--accent-text); font-weight: 600; }
 .cell-pick {
   border: 0;
@@ -630,6 +642,21 @@ th button.sort:hover, th button.sort.active { color: var(--ink); }
 .rules { list-style: none; margin: 0 0 12px; padding: 0; display: grid; gap: 10px; }
 .rule-check { align-items: flex-start; }
 .rule-check .badge { margin-top: 2px; }
+
+/* The (i) after a rule: what exactly it looks for, in a tooltip on hover,
+   focus or a tap. Fixed, so that it shows in a modal dialog too. */
+.info {
+  display: inline-flex; align-items: center; justify-content: center; flex: none; width: 16px; height: 16px; padding: 0;
+  vertical-align: text-bottom; border: 1px solid var(--line-strong); border-radius: 50%; background: transparent; color: var(--muted);
+  font: italic 600 10px/1 Georgia, serif; cursor: help;
+}
+.info:hover, .info:focus-visible { color: var(--ink); border-color: var(--ink); }
+.info-tip {
+  position: fixed; z-index: 1000; width: min(360px, calc(100vw - 16px)); padding: 10px 12px;
+  background: var(--surface); color: var(--ink); border: 1px solid var(--line-strong); border-radius: var(--radius);
+  box-shadow: var(--shadow-lg); font-size: 13px; font-weight: 400; line-height: 1.45; white-space: pre-line;
+  overflow-wrap: anywhere; pointer-events: none;
+}
 fieldset.group { border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 12px; margin: 0; display: grid; gap: 8px; }
 fieldset.group legend { padding: 0 4px; font-weight: 600; font-size: 14px; }
 
@@ -683,3 +710,14 @@ html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
 /* 100vh is the height of the screen without the bars of a phone's browser;
    100dvh is what is seen, so a dialog keeps its title and buttons in view. */
 .dialog, dialog.modal { max-height: calc(100dvh - 32px); }
+
+/* Settings: the password and two-factor authentication share a tab. */
+.settings-group + .settings-group { margin-top: 24px; padding-top: 16px; border-top: 1px solid var(--line); }
+.settings-group h3 { margin: 0 0 12px; font-size: 16px; }
+
+/* A chart whose columns pick a period: a drag draws a band over the days,
+   the days picked before are marked. */
+.chart.selectable { cursor: crosshair; touch-action: pan-y; user-select: none; }
+.chart .zoom-band { fill: var(--accent); fill-opacity: 0.15; pointer-events: none; }
+.chart .picked-band { fill: var(--accent); fill-opacity: 0.08; pointer-events: none; }
+.chart .hidden { display: none; }

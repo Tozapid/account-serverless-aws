@@ -10,6 +10,14 @@ Credit…), by day, by service, by region, by the value of the tag COST_TAG
 (the project), by day and service, and the top usage types. "usage_days"
 leaves out tax, credits and refunds; the spikes are looked for in it.
 
+The sums keep the services, regions and projects apart, so they cannot say
+what one service cost in one region. The filters of the page need that: the
+lines are also summed by combination of day, service, region, project, type
+of line and usage type, packed (common.pack) in pk = COSTCOMBOS,
+sk = <YYYY-MM>. Past common.PACK_BYTES the smallest combinations lose their
+usage type, so that the totals stay. summary() sums the days of a period,
+of one month or several, as a month is summed, of what a filter keeps.
+
 Budgets are not in the report: the daily job reads them through the Budgets
 API (DescribeBudgets, free) and keeps them in pk = BUDGETS, sk = SNAPSHOT.
 The page reads both from the table only; the demo has budgets of its own
@@ -44,6 +52,10 @@ USAGE_LIMIT = 40
 UNTAGGED = "(untagged)"
 SPIKE_DAYS = 14
 SPIKE_MIN_BASELINE = 7
+SEP = "\x1f"
+COMBO_FIELDS = ("day", "service", "region", "project", "kind", "usage")
+# The fields a filter of the page picks; the day is the chart's.
+FILTER_FIELDS = COMBO_FIELDS[1:]
 
 
 # Reports ----------------------------------------------------------------------------
@@ -58,9 +70,7 @@ def handle(bucket, key, expires=None):
     summary = summarize(read_rows(bucket, files), period)
     summary["files"] = len(files)
     summary["export_time"] = str(manifest.get("exportTime") or manifest.get("reportTime") or "")
-    if expires:
-        summary["expires"] = expires
-    common.table().put_item(Item=common.clean_item(summary))
+    save(summary, expires)
     result = {"period": period, "files": len(files), "rows": summary["rows"], "total": round(summary["total"], 2)}
     common.logger.info("report %s", json.dumps(result))
     return result
@@ -94,6 +104,19 @@ def read_rows(bucket, keys):
         yield from csv.DictReader(io.StringIO(body.decode("utf-8-sig")))
 
 
+def save(summary, expires=None):
+    """The sums of a month, and apart from them its combinations."""
+    combos = summary.pop("combos", {})
+    extra = {"expires": expires} if expires else {}
+    common.table().put_item(Item=common.clean_item({**summary, **extra}))
+    common.table().put_item(Item={"pk": "COSTCOMBOS", "sk": summary["period"], "z": common.fit(rounded(combos), coarse), **extra})
+
+
+def coarse(key):
+    """A combination without its usage type."""
+    return SEP.join(key.split(SEP)[:-1] + [""])
+
+
 def tag_value(raw, name):
     """The value of the tag in resource_tags, a JSON map whose keys are
     user_<tag>; the case of the key is not relied on."""
@@ -114,7 +137,7 @@ def summarize(rows, period):
     tag = os.environ.get("COST_TAG", "Project")
     total, count, currency = 0.0, 0, ""
     kinds, days, usage_days, services, regions, projects, usage = {}, {}, {}, {}, {}, {}, {}
-    day_services = {}
+    day_services, combos = {}, {}
     for row in rows:
         count += 1
         try:
@@ -125,16 +148,20 @@ def summarize(rows, period):
         kind = row.get("line_item_line_item_type") or "Usage"
         day = (row.get("line_item_usage_start_date") or "")[:10] or period + "-01"
         service = row.get("line_item_product_code") or "?"
+        region = row.get("product_region_code") or "global"
+        project = tag_value(row.get("resource_tags"), tag) or UNTAGGED
+        usage_type = row.get("line_item_usage_type") or "?"
         total += cost
         add(kinds, kind, cost)
         add(days, day, cost)
         add(services, service, cost)
-        add(regions, row.get("product_region_code") or "global", cost)
-        add(projects, tag_value(row.get("resource_tags"), tag) or UNTAGGED, cost)
+        add(regions, region, cost)
+        add(projects, project, cost)
+        add(combos, SEP.join((day, service, region, project, kind, usage_type)), cost)
         if kind not in NOT_USAGE:
             add(usage_days, day, cost)
             add(day_services.setdefault(day, {}), service, cost)
-            add(usage, f"{service} · {row.get('line_item_usage_type') or '?'}", cost)
+            add(usage, f"{service} · {usage_type}", cost)
     return {
         "pk": "COST",
         "sk": period,
@@ -151,6 +178,96 @@ def summarize(rows, period):
         "projects": rounded(projects),
         "day_services": {day: rounded(values) for day, values in day_services.items()},
         "usage": rounded(dict(sorted(usage.items(), key=lambda pair: abs(pair[1]), reverse=True)[:USAGE_LIMIT])),
+        "combos": combos,
+    }
+
+
+def matcher(fields, text):
+    """What a filter keeps of a combination: the values clicked, all of them,
+    and a text any of its fields may hold."""
+    text = text.lower()
+
+    def keep(parts):
+        if any(parts[name] != value for name, value in fields.items()):
+            return False
+        return not text or any(text in parts[name].lower() for name in FILTER_FIELDS)
+    return keep
+
+
+def month_end(period):
+    first = datetime.strptime(period + "-01", "%Y-%m-%d")
+    return ((first + timedelta(days=32)).replace(day=1) - timedelta(days=1)).strftime("%Y-%m-%d")
+
+
+def months(first, last):
+    """The months first…last touch, as YYYY-MM."""
+    found, current = [], first[:7]
+    while current <= last[:7]:
+        found.append(current)
+        current = (datetime.strptime(current + "-01", "%Y-%m-%d") + timedelta(days=32)).strftime("%Y-%m")
+    return found
+
+
+def summary(first, last, keep, filtered=True):
+    """The days first…last as summarize() sums a month, of the lines a filter
+    keeps, from the combinations of their months. A month read before the
+    combinations were kept is taken whole from its sums when nothing filters
+    and the period covers it; else it is left out and listed in "missing"."""
+    today = common.day_of(common.now_utc())
+    total, currency, updated, missing, found = 0.0, "", "", [], False
+    kinds, days, usage_days, services, regions, projects, usage, day_services = {}, {}, {}, {}, {}, {}, {}, {}
+    for period in months(first, last):
+        month = common.get("COST", period)
+        if not month:
+            continue
+        found = True
+        currency = currency or month.get("currency", "")
+        updated = max(updated, str(month.get("updated", "")))
+        item = common.get("COSTCOMBOS", period)
+        if item:
+            for key, cost in common.unpack(item.get("z")).items():
+                parts = dict(zip(COMBO_FIELDS, key.split(SEP)))
+                if not first <= parts["day"] <= last or not keep(parts):
+                    continue
+                total += cost
+                add(kinds, parts["kind"], cost)
+                add(days, parts["day"], cost)
+                add(services, parts["service"], cost)
+                add(regions, parts["region"], cost)
+                add(projects, parts["project"], cost)
+                if parts["kind"] not in NOT_USAGE:
+                    add(usage_days, parts["day"], cost)
+                    add(day_services.setdefault(parts["day"], {}), parts["service"], cost)
+                    if parts["usage"]:
+                        add(usage, f"{parts['service']} · {parts['usage']}", cost)
+        elif not filtered and first <= period + "-01" and last >= min(month_end(period), today):
+            total += float(month.get("total", 0))
+            for target, name in ((kinds, "kinds"), (days, "days"), (usage_days, "usage_days"), (services, "services"),
+                                 (regions, "regions"), (projects, "projects"), (usage, "usage")):
+                for key, cost in (month.get(name) or {}).items():
+                    add(target, key, float(cost))
+            for day, values in (month.get("day_services") or {}).items():
+                for key, cost in values.items():
+                    add(day_services.setdefault(day, {}), key, float(cost))
+        else:
+            missing.append(period)
+    return {
+        "from": first,
+        "to": last,
+        "empty": not found,
+        "missing": missing,
+        "currency": currency or "USD",
+        "updated": updated,
+        "total": round(total, 6),
+        "kinds": rounded(kinds),
+        "days": rounded(days),
+        "usage_days": rounded(usage_days),
+        "services": rounded(services),
+        "regions": rounded(regions),
+        "projects": rounded(projects),
+        "day_services": {day: rounded(values) for day, values in day_services.items()},
+        "usage": rounded(dict(sorted(usage.items(), key=lambda pair: abs(pair[1]), reverse=True)[:USAGE_LIMIT])),
+        "filtered": filtered,
     }
 
 

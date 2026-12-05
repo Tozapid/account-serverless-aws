@@ -18,6 +18,17 @@ for FILE_DAYS), which the daily job folds into one item of the day
 A day is read from both. The lists of a file and of a day keep their
 busiest entries only, so the far end of a long list is approximate.
 
+The lists keep each field apart, so they cannot say which addresses asked
+for one path. The filters of the page need that: every request is also
+counted under its combination of path, status, method, address, country,
+user agent, referrer, cache result, requester, error code and hour, with its
+bytes and time. The combinations of a file go into its item, packed
+(common.pack, the attribute z); those of a folded day into an item of their
+own (sk = COMBOS) next to the item of the day, with the same files. Past
+common.PACK_BYTES the rarest combinations keep their status, method,
+country, cache result, error code and hour only (coarse), so that the totals
+stay. summary() counts what a filter keeps, over the days of the page.
+
 The sources seen are pk = TRAFFIC, sk = SOURCE#<source>, with their last
 day.
 """
@@ -41,6 +52,14 @@ TOTALS = ("requests", "bytes", "s2xx", "s3xx", "s4xx", "s5xx", "hits", "time_ms"
 SOURCE_RE = re.compile(r"(cloudfront|s3)/[\w.-]{1,100}")
 TOKEN_RE = re.compile(r'\[[^\]]*\]|"[^"]*"|\S+')
 CF_KEY_RE = re.compile(r"^cloudfront/([\w.-]+)/")
+SEP = "\x1f"
+COMBO_FIELDS = ("path", "status", "method", "ip", "country", "agent", "referrer", "result", "requester", "error", "hour")
+COARSE = ("status", "method", "country", "result", "error", "hour")
+# The list of the page each field of a combination counts in.
+LISTS = {"path": "paths", "status": "statuses", "method": "methods", "ip": "ips", "country": "countries", "agent": "agents",
+         "referrer": "referrers", "result": "results", "requester": "requesters", "error": "errors", "hour": "hours"}
+FILE_BYTES = 200_000
+LIST_LIMIT = 50
 S3_KEY_RE = re.compile(r"^s3/\d+/[\w-]+/([\w.-]+)/")
 
 
@@ -161,7 +180,7 @@ def requester(value):
 # Counting ---------------------------------------------------------------------------
 
 def empty():
-    return {**{name: 0 for name in TOTALS}, **{name: Counter() for name in MAPS}}
+    return {**{name: 0 for name in TOTALS}, **{name: Counter() for name in MAPS}, "combos": {}}
 
 
 def short(value):
@@ -185,6 +204,23 @@ def count(counts, request):
                         ("hours", request["hour"])):
         if value:
             counts[name][short(value)] += 1
+    common.merge(counts["combos"], combo_key(request), [1, request["bytes"], request["time_ms"]])
+
+
+def combo_key(request):
+    return SEP.join(str(request["status"] or "?") if name == "status" else short(str(request.get(name) or ""))
+                    for name in COMBO_FIELDS)
+
+
+def split(key):
+    values = key.split(SEP)
+    return dict(zip(COMBO_FIELDS, values + [""] * (len(COMBO_FIELDS) - len(values))))
+
+
+def coarse(key):
+    """A combination with its fields of many values left out."""
+    parts = split(key)
+    return SEP.join(parts[name] if name in COARSE else "" for name in COMBO_FIELDS)
 
 
 def stored(counts, limit):
@@ -195,20 +231,30 @@ def stored(counts, limit):
 
 
 def save_file(source, day, file_id, counts):
-    common.table().put_item(Item={"pk": f"TRAFFIC#{source}#{day}", "sk": "F#" + file_id, **stored(counts, FILE_LIMIT),
-                                  "expires": common.expires_in(FILE_DAYS * 86400)})
+    item = {"pk": f"TRAFFIC#{source}#{day}", "sk": "F#" + file_id, **stored(counts, FILE_LIMIT),
+            "expires": common.expires_in(FILE_DAYS * 86400)}
+    if counts["combos"]:
+        item["z"] = common.fit(counts["combos"], coarse, FILE_BYTES)
+    common.table().put_item(Item=item)
 
 
-def add(total, item):
+def add(total, item, combos=True):
     for name in TOTALS:
         total[name] += int(item.get(name, 0))
     for name in MAPS:
         total[name].update({key: int(value) for key, value in (item.get(name) or {}).items()})
+    if combos:
+        add_combos(total, item)
 
 
-def read(source, day):
+def add_combos(total, item):
+    for key, value in common.unpack(item.get("z")).items():
+        common.merge(total["combos"], key, [int(amount) for amount in value])
+
+
+def read(source, day, combos=False):
     """The counts of a day: the folded item and the files not in it; None when
-    there are none."""
+    there are none. With combos, also the combinations."""
     items = common.query_all(f"TRAFFIC#{source}#{day}")
     if not items:
         return None
@@ -216,30 +262,28 @@ def read(source, day):
     done = set((folded or {}).get("files") or [])
     total = empty()
     if folded:
-        add(total, folded)
+        add(total, folded, False)
     for item in items:
-        if item["sk"].startswith("F#") and item["sk"][2:] not in done:
-            add(total, item)
+        if item["sk"] == "COMBOS" and combos:
+            add_combos(total, item)
+        elif item["sk"].startswith("F#") and item["sk"][2:] not in done:
+            add(total, item, combos)
     return total
 
 
 def compact(source, day):
-    """Folds the items of the files of a day into the item of the day."""
+    """Folds the items of the files of a day into the items of the day."""
     items = common.query_all(f"TRAFFIC#{source}#{day}")
     files = [item for item in items if item["sk"].startswith("F#")]
     if not files:
         return 0
+    total = read(source, day, combos=True)
     folded = next((item for item in items if item["sk"] == "DAY"), None) or {}
-    done = set(folded.get("files") or [])
-    total = empty()
-    if folded:
-        add(total, folded)
-    for item in files:
-        if item["sk"][2:] not in done:
-            add(total, item)
-            done.add(item["sk"][2:])
-    common.table().put_item(Item={"pk": f"TRAFFIC#{source}#{day}", "sk": "DAY", "day": day, **stored(total, DAY_LIMIT),
-                                  "files": sorted(done)})
+    done = sorted(set(folded.get("files") or []) | {item["sk"][2:] for item in files})
+    pk = f"TRAFFIC#{source}#{day}"
+    if total["combos"]:
+        common.table().put_item(Item={"pk": pk, "sk": "COMBOS", "z": common.fit(total["combos"], coarse), "files": done})
+    common.table().put_item(Item={"pk": pk, "sk": "DAY", "day": day, **stored(total, DAY_LIMIT), "files": done})
     with common.table().batch_writer() as batch:
         for item in files:
             batch.delete_item(Key={"pk": item["pk"], "sk": item["sk"]})
@@ -275,8 +319,78 @@ def days(source, first, last):
     return found
 
 
-def day(source, value):
-    counts = read(source, value)
-    if counts is None:
+def each_day(first, last):
+    current = last
+    while current >= first:
+        yield current
+        current = common.days_before(current, 1)
+
+
+def period(source, first, last):
+    """The counts of the days first…last together, with their lists; None
+    when none of them has logs."""
+    total, found = empty(), False
+    for current in each_day(first, last):
+        counts = read(source, current)
+        if counts is not None:
+            found = True
+            add(total, counts, False)
+    if not found:
         return None
-    return {**totals(counts), **{name: dict(counts[name].most_common(50)) for name in MAPS}}
+    return {**totals(total), **{name: dict(total[name].most_common(LIST_LIMIT)) for name in MAPS}}
+
+
+def day(source, value):
+    return period(source, value, value)
+
+
+def matcher(fields, errors_only, text):
+    """What a filter keeps of a combination: the values clicked (all of them),
+    only errors (4xx and 5xx) and a text any field may hold."""
+    text = text.lower()
+
+    def keep(parts):
+        if errors_only and not (parts["status"].isdigit() and int(parts["status"]) >= 400):
+            return False
+        if any(parts[name] != value for name, value in fields.items()):
+            return False
+        return not text or any(text in parts[name].lower() for name in COMBO_FIELDS)
+    return keep
+
+
+def summary(source, first, last, start, end, keep):
+    """Per day of first…last the totals of what a filter keeps (None: no
+    data), and for start…end those totals together with their lists (None:
+    no data on any of these days)."""
+    days, detail, found = {}, empty(), False
+    for current in each_day(min(first, start), max(last, end)):
+        shown = first <= current <= last
+        counts = read(source, current, combos=True)
+        if not counts or not counts["combos"]:
+            if shown:
+                days[current] = None
+            continue
+        inside = start <= current <= end
+        found = found or inside
+        totals_of_day = empty()
+        for key, (requests, sent, taken) in counts["combos"].items():
+            parts = split(key)
+            if not keep(parts):
+                continue
+            for target in (totals_of_day, detail) if inside else (totals_of_day,):
+                target["requests"] += requests
+                target["bytes"] += sent
+                target["time_ms"] += taken
+                group = int(parts["status"]) // 100 if parts["status"].isdigit() else 0
+                if 2 <= group <= 5:
+                    target[f"s{group}xx"] += requests
+                if parts["result"] in ("Hit", "RefreshHit"):
+                    target["hits"] += requests
+            if inside:
+                for name, value in parts.items():
+                    if value:
+                        detail[LISTS[name]][value] += requests
+        if shown:
+            days[current] = totals(totals_of_day)
+    counts = {**totals(detail), **{name: dict(detail[name].most_common(LIST_LIMIT)) for name in MAPS}} if found else None
+    return {"days": days, "counts": counts}

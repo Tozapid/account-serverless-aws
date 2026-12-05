@@ -1,7 +1,8 @@
 import json
 import os
 import unittest
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
+from unittest import mock
 
 import app
 import common
@@ -13,6 +14,14 @@ DEMO = "demo@example.com"
 
 class ResetTest(unittest.TestCase):
     def setUp(self):
+        # Two in the afternoon of today: the seed makes most of its requests
+        # then, and a run just after midnight would find no record of the new
+        # day and none of its last hour.
+        today = datetime.now(timezone.utc).date()
+        afternoon = datetime(today.year, today.month, today.day, 14, tzinfo=timezone.utc)
+        clock = mock.patch.object(common, "now_utc", lambda: afternoon)
+        clock.start()
+        self.addCleanup(clock.stop)
         self.fakes = fakes.install()
         os.environ.update({"TABLE_NAME": "account", "USER_POOL_ID": "pool", "ADMIN_GROUP": "admins", "DEMO_EMAIL": DEMO,
                            "DEMO_PASSWORD_PARAMETER": "/account-serverless/admin-password", "COST_TAG": "Project",
@@ -74,6 +83,13 @@ class ResetTest(unittest.TestCase):
         self.assertIsNotNone(common.get("TRAFFIC#cloudfront/website#" + yesterday, "DAY"))
         _, bucket = self.call("GET", "/api/traffic/day", params={"source": "s3/orders-uploads-123456789012", "day": yesterday})
         self.assertIn("role/orders-api/orders-api", bucket["counts"]["requesters"])
+        # The filters of the traffic and of the costs have their combinations.
+        _, errors = self.call("GET", "/api/traffic/summary", params={"source": "cloudfront/website", "from": week_ago, "to": today,
+                                                                     "start": week_ago, "end": today, "errors": "1"})
+        self.assertTrue(0 < errors["counts"]["requests"] == errors["counts"]["s4xx"] + errors["counts"]["s5xx"])
+        _, month = self.call("GET", "/api/costs/" + overview["period"] + "/summary", params={"region": "global"})
+        self.assertFalse(month.get("empty"))
+        self.assertLess(month["total"], overview["month"]["total"])
         # Only the incidents are news: the routine was learned first.
         principals = {item.get("principal") for item in common.query_all("FINDINGS") if item["rule"] == "new_principal"}
         self.assertEqual(principals, {"user/contractor"})

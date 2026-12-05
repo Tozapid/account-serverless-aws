@@ -174,7 +174,7 @@ def write_costs(seed, now):
     for period, rows in sorted(cost_rows(spec, now).items()):
         summary = costs.summarize(rows, period)
         summary.update(files=1, export_time=common.iso(now))
-        common.table().put_item(Item=common.clean_item(summary))
+        costs.save(summary)
         months[period] = summary
     current = months.get(now.strftime("%Y-%m")) or {}
     elapsed = now.day - 1 + (now.hour * 60 + now.minute) / 1440
