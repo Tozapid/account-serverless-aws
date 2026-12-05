@@ -216,7 +216,7 @@ The page and the API are one: `/api/*` with the Cognito token of the user.
 | `GET /api/costs`, `GET /api/costs/<YYYY-MM>` | The months; the sums of one |
 | `GET /api/budgets` | The budgets |
 | `GET /api/trail/days?from=&to=` | The counters of up to 92 days |
-| `GET /api/trail/events?day=` or `?from=&to=`, `&cursor=&errors=1&writes=1&q=&principal=&source=&name=&region=&ip=&error=` | The events of a day or a period, filtered |
+| `GET /api/trail/events?day=` or `?from=&to=`, `&cursor=&errors=1&writes=1&alerts=1&q=&principal=&source=&name=&region=&ip=&error=` | The events of a day or a period, filtered, each with what the rules found in it |
 | `GET /api/trail/summary?from=&to=&start=&end=` with the same filter | What the filter keeps, by day, and the lists of the period |
 | `GET /api/trail/events/<day>/<id>` | One event with its request |
 | `GET /api/recommendations` | The recommendations of Cost Optimization Hub |

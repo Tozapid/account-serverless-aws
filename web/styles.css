@@ -561,6 +561,14 @@ table.data .amount { text-align: right; white-space: nowrap; font-variant-numeri
 table.events tbody tr { cursor: pointer; }
 table.events tbody tr:hover, table.events tbody tr:focus-visible { background: var(--surface-2); }
 table.events tr.failed td:first-child { box-shadow: inset 3px 0 var(--danger); }
+/* An event a rule found: its findings as badges before the name. */
+table.events tr.alerted td:first-child { box-shadow: inset 3px 0 var(--warn); }
+table.events tr.alerted.failed td:first-child { box-shadow: inset 3px 0 var(--danger); }
+.alert-marks { display: inline-flex; flex-wrap: wrap; gap: 4px; margin-right: 6px; vertical-align: middle; }
+.alert-mark { border: 0; background: none; padding: 0; font: inherit; cursor: pointer; }
+.alert-mark .badge { font-size: 11px; }
+.alert-mark.done .badge { background: var(--surface-2); color: var(--muted); text-decoration: line-through; }
+.alert-mark:hover .badge, .alert-mark:focus-visible .badge { outline: 1px solid currentColor; }
 table.events .principal { overflow-wrap: anywhere; max-width: 280px; }
 table.events { min-width: 760px; }
 table.events td { font-size: 13px; }

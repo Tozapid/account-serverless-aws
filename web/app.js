@@ -51,6 +51,9 @@
     // or error code narrowed the events to; the server applies it.
     eventFilter: { text: "", errors: false, writes: false, fields: {} },
     eventSort: { key: "time", desc: true },
+    // Only the events a rule found (the list of events only: the numbers
+    // and the chart count every call).
+    eventAlerts: false,
     // What the filter keeps, counted by combination (/api/trail/summary):
     // the tiles, the lists and the chart follow it; null without a filter.
     summary: null,
@@ -1255,6 +1258,7 @@
     const params = filterParams();
     params.set("from", state.trailFrom);
     params.set("to", state.trailTo);
+    if (state.eventAlerts) params.set("alerts", "1");
     if (cursor) params.set("cursor", cursor);
     return params.toString();
   }
@@ -1353,6 +1357,24 @@
     return total;
   }
 
+  // The findings of an event as badges of their severity, the open ones
+  // first; a click opens the finding. An acknowledged one is muted.
+  function alertMarks(event) {
+    const items = (event.findings || []).slice().sort((a, b) => Number(Boolean(a.ack)) - Number(Boolean(b.ack))
+      || Number(b.severity === "critical") - Number(a.severity === "critical"));
+    if (!items.length) return null;
+    return el("span", { class: "alert-marks" }, items.map((item) => el("button", {
+      type: "button",
+      class: "alert-mark" + (item.ack ? " done" : ""),
+      title: t("rule." + item.rule) + (item.ack ? " · " + t("findings.acked") : ""),
+      "aria-label": t("trail.alertOf", { rule: t("rule." + item.rule) }),
+      onclick: (click) => {
+        click.stopPropagation();
+        showFinding(item);
+      },
+    }, severityBadge(item.severity))));
+  }
+
   function trailView() {
     const from = state.trailFrom;
     const to = state.trailTo;
@@ -1393,20 +1415,35 @@
         topList(t("trail.regions"), numbers && numbers.regions, "regions"),
       ]),
       el("section", { class: "panel", id: "events" }, [
-        el("div", { class: "panel-head" }, el("h2", {}, t("trail.list"))),
-        el("p", { class: "hint" }, t("trail.listHint")),
+        el("div", { class: "panel-head" }, [
+          el("h2", {}, t("trail.list")),
+          el("label", { class: "check" }, [el("input", {
+            type: "checkbox",
+            checked: state.eventAlerts,
+            onchange: (event) => {
+              state.eventAlerts = event.target.checked;
+              reloadEvents();
+            },
+          }), t("trail.alertsOnly")]),
+        ]),
+        el("p", { class: "hint" }, t("trail.listHint") + " " + t("trail.alertsHint")),
         shown.length ? el("div", { class: "table-wrap" }, el("table", { class: "data events" }, [
           el("thead", {}, el("tr", {}, [["time", t("event.time")], ["name", t("event.name")], ["principal", t("event.principal")],
             ["region", t("event.region")], ["ip", t("event.ip")], ["error", t("event.error")]].map(([key, label]) => sortHeader(key, label)))),
-          el("tbody", {}, sortEvents(shown).map((event) => el("tr", { tabindex: "0", class: event.error ? "failed" : "", onclick: () => showEvent(event), onkeydown: (key) => key.key === "Enter" && showEvent(event) }, [
+          el("tbody", {}, sortEvents(shown).map((event) => el("tr", {
+            tabindex: "0",
+            class: [event.error ? "failed" : "", event.findings ? "alerted" : ""].filter(Boolean).join(" "),
+            onclick: () => showEvent(event),
+            onkeydown: (key) => key.key === "Enter" && showEvent(event),
+          }, [
             el("td", { class: "mono" }, several ? when(event.time) : clock(event.time)),
-            el("td", {}, [pickCell("name", event.name, "mono"), " ", pickCell("source", event.source, "muted small")]),
+            el("td", {}, [alertMarks(event), pickCell("name", event.name, "mono"), " ", pickCell("source", event.source, "muted small")]),
             el("td", { class: "principal" }, pickCell("principal", event.principal)),
             el("td", {}, pickCell("region", event.region)),
             el("td", {}, pickCell("ip", event.ip, "mono")),
             el("td", {}, pickCell("error", event.error, "status-bad")),
           ]))),
-        ])) : el("p", { class: "muted" }, t(filtering() ? "trail.noEventsFiltered" : several ? "trail.noEventsPeriod" : "trail.noEvents")),
+        ])) : el("p", { class: "muted" }, t(state.eventAlerts ? "trail.noAlerts" : filtering() ? "trail.noEventsFiltered" : several ? "trail.noEventsPeriod" : "trail.noEvents")),
         state.eventsCursor ? el("div", { class: "actions" }, el("button", { type: "button", class: "ghost", onclick: moreEvents }, t("trail.more"))) : null,
       ]),
     ];
@@ -1438,6 +1475,7 @@
         [t("event.readOnly"), t(event.read_only ? "yes" : "no")],
         [t("event.id"), el("span", { class: "mono" }, event.id)],
       ]),
+      event.findings ? el("div", {}, [el("h3", {}, t("event.findings")), el("ul", { class: "findings" }, event.findings.map(findingRow))]) : null,
       event.resources ? el("div", {}, [el("h3", {}, t("event.resources")), el("ul", { class: "plain mono small" }, event.resources.map((arn) => el("li", {}, arn)))]) : null,
       event.request ? el("div", {}, [el("h3", {}, t("event.request")), el("pre", { class: "code" }, pretty(event.request))]) : null,
       event.extra ? el("div", {}, [el("h3", {}, t("event.extra")), el("pre", { class: "code" }, pretty(event.extra))]) : null,

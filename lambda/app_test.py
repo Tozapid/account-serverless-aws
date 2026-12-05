@@ -373,6 +373,9 @@ class ApiTest(Base):
         self.assertEqual((status, len(data["items"]), data["items"][0]["time"]), (200, 3, "2026-10-17T10:02:00Z"))
         status, event = self.call("GET", "/api/trail/events/2026-10-17/" + data["items"][0]["sk"])
         self.assertEqual((status, event["name"]), (200, "CreateAccessKey"))
+        # Each event carries what the rules found in it.
+        self.assertEqual([item["rule"] for item in event["findings"]], ["iam_credentials"])
+        self.assertTrue(all(item["findings"][0]["severity"] == "critical" for item in data["items"]))
         status, found = self.call("GET", "/api/findings")
         self.assertEqual(len(found["items"]), 3)
         finding = found["items"][0]
@@ -390,6 +393,10 @@ class ApiTest(Base):
         trail.process(records)
         status, data = self.call("GET", "/api/trail/events", params={"day": "2026-10-17", "principal": "user/bob"})
         self.assertEqual((status, [item["name"] for item in data["items"]]), (200, ["PutObject"]))
+        # Only the events a rule found: the five changes of IAM, not the denied read.
+        found = self.call("GET", "/api/trail/events", params={"day": "2026-10-17", "alerts": "1"})[1]["items"]
+        self.assertEqual(({item["name"] for item in found}, len(found)), ({"TagRole"}, 5))
+        self.assertNotIn("findings", self.call("GET", "/api/trail/events", params={"day": "2026-10-17", "principal": "user/bob"})[1]["items"][0])
         both = {"day": "2026-10-17", "source": "iam", "name": "TagRole"}
         self.assertEqual(len(self.call("GET", "/api/trail/events", params=both)[1]["items"]), 5)
         self.assertEqual(self.call("GET", "/api/trail/events", params={**both, "errors": "1"})[1]["items"], [])

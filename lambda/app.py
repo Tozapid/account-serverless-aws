@@ -25,7 +25,8 @@ region, project, kind, usage (the days of a period as a filter keeps them;
 /trail/days?from=&to= (counters), /trail/events?day=&cursor=&errors=1&writes=1&q=
 and any of principal, source, name, region, ip, error,
 /trail/summary?from=&to=&start=&end= (or &day=) with the same filter, and
-/trail/events/<day>/<sk> (the events also take from=&to= for a period); /findings?cursor=&severity=&rule=;
+/trail/events/<day>/<sk> (the events also take from=&to= for a period, and
+alerts=1 for those a rule found; each carries its findings); /findings?cursor=&severity=&rule=;
 /recommendations; /traffic (the sources), /traffic/days?source=&from=&to=,
 /traffic/day?source=&day= or &from=&to= (a period),
 /traffic/summary?source=&from=&to=&start=&end=&errors=1&q= and any of the
@@ -227,7 +228,7 @@ def route(method, parts, event, me):
         item = common.get("EVENTS#" + parts[2], parts[3])
         if not item:
             raise ApiError(404, "event_not_found")
-        return response(200, public(item))
+        return response(200, with_findings(public(item), event_findings(parts[2], parts[2])))
     if parts == ["findings"] and method == "GET":
         return response(200, findings(query_param(event, "cursor"), query_param(event, "severity"), query_param(event, "rule")))
     if parts == ["findings"] and method == "PATCH":
@@ -357,6 +358,10 @@ def trail_events(event):
         raise ApiError(400, "bad_day")
     day_range(first, last)
     keep = event_filter(event)
+    alerts = event_findings(first, last)
+    if query_param(event, "alerts") == "1":
+        keep_fields = keep
+        keep = lambda item: item["sk"] in alerts and keep_fields(item)  # noqa: E731
 
     # The table is read a page at a time, a day after the other; a narrow
     # filter reads on until a page is full or EVENTS_READS pages are read, and
@@ -376,7 +381,25 @@ def trail_events(event):
     cursor = None
     if current:
         cursor = base64.urlsafe_b64encode(json.dumps({"day": current, "key": common.plain(key)}).encode("utf-8")).decode("ascii")
-    return {"from": first, "to": last, "items": [public(item) for item in found], "next_cursor": cursor}
+    return {"from": first, "to": last, "items": [with_findings(public(item), alerts) for item in found], "next_cursor": cursor}
+
+
+def event_findings(first, last):
+    """The findings of the events of the days first…last, by the sk of their
+    event: what the rules found in a record, or a principal or a sign-in
+    address seen for the first time. Their sk begins with the time of the
+    record."""
+    found = {}
+    for item in common.query_all("FINDINGS", start=first, end=last + "T23:59:59Z~"):
+        if item.get("event_sk"):
+            found.setdefault(item["event_sk"], []).append(public(item))
+    return found
+
+
+def with_findings(item, alerts):
+    if item["sk"] in alerts:
+        item["findings"] = alerts[item["sk"]]
+    return item
 
 
 def events_cursor(value, first, last):
