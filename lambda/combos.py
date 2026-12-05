@@ -101,8 +101,18 @@ def compact_recent(today):
     return sum(compact(common.days_before(today, back)) for back in range(1, COMPACT_DAYS + 1))
 
 
+# The value of the error code a filter asks for to keep the calls that worked.
+NO_ERROR = "(none)"
+
+
+def wanted(fields):
+    """The values of a filter as the fields hold them: no error code is ""."""
+    return {name: "" if name == "error" and value == NO_ERROR else value for name, value in fields.items()}
+
+
 def matcher(fields, errors_only, writes_only, text):
     text = text.lower()
+    fields = wanted(fields)
 
     def keep(parts):
         if errors_only and not parts["error"]:

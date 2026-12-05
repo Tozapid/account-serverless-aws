@@ -23,7 +23,8 @@ months), /costs/<YYYY-MM>, /costs/summary?from=&to=&q= and any of service,
 region, project, kind, usage (the days of a period as a filter keeps them;
 /costs/<YYYY-MM>/summary for a month); /budgets;
 /trail/days?from=&to= (counters), /trail/events?day=&cursor=&errors=1&writes=1&q=
-and any of principal, source, name, region, ip, error,
+and any of principal, source, name, region, ip, error (error=(none): the calls
+that worked),
 /trail/summary?from=&to=&start=&end= (or &day=) with the same filter, and
 /trail/events/<day>/<sk> (the events also take from=&to= for a period, and
 alerts=1 for those a rule found; each carries its findings); /findings?cursor=&severity=&rule=;
@@ -335,6 +336,7 @@ def filter_params(event):
 
 def event_filter(event):
     fields, errors_only, writes_only, text = filter_params(event)
+    fields = combos.wanted(fields)
     text = text.lower()
 
     def keep(item):

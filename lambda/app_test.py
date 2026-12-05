@@ -397,6 +397,9 @@ class ApiTest(Base):
         found = self.call("GET", "/api/trail/events", params={"day": "2026-10-17", "alerts": "1"})[1]["items"]
         self.assertEqual(({item["name"] for item in found}, len(found)), ({"TagRole"}, 5))
         self.assertNotIn("findings", self.call("GET", "/api/trail/events", params={"day": "2026-10-17", "principal": "user/bob"})[1]["items"][0])
+        # The calls that worked: no error code.
+        worked = self.call("GET", "/api/trail/events", params={"day": "2026-10-17", "error": "(none)"})[1]["items"]
+        self.assertEqual(({item["name"] for item in worked}, len(worked)), ({"TagRole"}, 5))
         both = {"day": "2026-10-17", "source": "iam", "name": "TagRole"}
         self.assertEqual(len(self.call("GET", "/api/trail/events", params=both)[1]["items"]), 5)
         self.assertEqual(self.call("GET", "/api/trail/events", params={**both, "errors": "1"})[1]["items"], [])
@@ -430,6 +433,7 @@ class ApiTest(Base):
                                         "2026-10-17": {"events": 3, "writes": 1, "errors": 0, "signins": 0}})
         self.assertEqual(both["day"]["changes"], {"kms:CreateKey": 1})
         self.assertEqual(summary(principal="user/bob", source="kms", writes="1")["day"]["events"], 1)
+        self.assertEqual(summary(principal="user/bob", error="(none)")["day"]["events"], 3)
         bob_day = summary(principal="user/bob")["day"]
         self.assertEqual((bob_day["events"], bob_day["errors"], bob_day["sources"]), (4, 1, {"kms": 3, "iam": 1}))
         # Reads keep no event name: a text finds the changes by theirs.

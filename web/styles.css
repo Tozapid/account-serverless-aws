@@ -578,6 +578,8 @@ table.events td { font-size: 13px; }
 table.data tr.pickable { cursor: pointer; }
 table.data tr.pickable:hover, table.data tr.pickable:focus-visible { background: var(--surface-2); }
 table.data tr.picked td { background: var(--accent-soft); }
+/* A row after the shares, such as the calls without an error. */
+table.data tr.extra td { border-top: 1px dashed var(--line-strong); color: var(--muted); }
 table.data tr.picked .name { color: var(--accent-text); font-weight: 600; }
 .cell-pick {
   border: 0;

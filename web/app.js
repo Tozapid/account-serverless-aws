@@ -758,10 +758,13 @@
   // The amounts of a map as rows with a bar of their share, biggest first.
   // With pick, a row is a button: pick(key) gets the key of the row, and
   // picked(key) marks the chosen one.
-  function shareTable(values, unit, nameOf, limit, pick, picked) {
+  // extras: [key, amount] rows after the others, outside their shares (the
+  // calls without an error under the error codes).
+  function shareTable(values, unit, nameOf, limit, pick, picked, extras) {
     const rows = Object.entries(values || {}).map(([key, value]) => [key, Number(value)]).sort((a, b) => Math.abs(b[1]) - Math.abs(a[1]));
     const total = rows.reduce((all, [, value]) => all + Math.max(0, value), 0);
-    if (!rows.length) return el("p", { class: "muted" }, t("none"));
+    const more = (extras || []).filter(([, value]) => value > 0);
+    if (!rows.length && !more.length) return el("p", { class: "muted" }, t("none"));
     const attrs = (key) => (pick && key !== "other" ? {
       class: picked && picked(key) ? "pickable picked" : "pickable",
       tabindex: "0",
@@ -770,11 +773,18 @@
       onclick: () => pick(key),
       onkeydown: (event) => (event.key === "Enter" || event.key === " ") && (event.preventDefault(), pick(key)),
     } : {});
-    return el("table", { class: "data" }, el("tbody", {}, rows.slice(0, limit || 50).map(([key, value]) => el("tr", attrs(key), [
-      el("td", { class: "name" }, nameOf ? nameOf(key) : key),
-      el("td", { class: "share" }, el("span", { class: "share-bar", style: `width:${total > 0 ? Math.max(0, (value / total) * 100) : 0}%` })),
-      el("td", { class: "amount" }, unit === null ? number(value) : money(value, unit)),
-    ]))));
+    const row = (key, value, share, extra) => {
+      const base = attrs(key);
+      return el("tr", { ...base, class: [base.class, extra ? "extra" : ""].filter(Boolean).join(" ") || null }, [
+        el("td", { class: "name" }, nameOf ? nameOf(key) : key),
+        el("td", { class: "share" }, share === null ? null : el("span", { class: "share-bar", style: `width:${share}%` })),
+        el("td", { class: "amount" }, unit === null ? number(value) : money(value, unit)),
+      ]);
+    };
+    return el("table", { class: "data" }, el("tbody", {}, [
+      ...rows.slice(0, limit || 50).map(([key, value]) => row(key, value, total > 0 ? Math.max(0, (value / total) * 100) : 0, false)),
+      ...more.map(([key, value]) => row(key, value, null, true)),
+    ]));
   }
 
   // Filters -----------------------------------------------------------------
@@ -870,7 +880,7 @@
     return el("div", { class: "chips" }, [
       ...Object.entries(filter.fields).map(([name, value]) => el("span", { class: "chip" }, [
         el("span", { class: "muted" }, label(name) + ": "),
-        el("span", { class: "mono" }, value),
+        el("span", { class: "mono" }, valueName(value)),
         el("button", {
           type: "button",
           class: "chip-remove",
@@ -897,7 +907,7 @@
   // The filter in a few words, for the legend: the picked values, the text
   // and the switches.
   function filterLabel(filter) {
-    const parts = Object.values(filter.fields);
+    const parts = Object.values(filter.fields).map(valueName);
     if (filter.text.trim()) parts.push(`«${filter.text.trim()}»`);
     if (filter.writes) parts.push(t("trail.onlyChanges"));
     if (filter.errors) parts.push(t("trail.onlyErrors"));
@@ -906,10 +916,10 @@
 
   // A list whose rows narrow the filter: toFields(key) gives the values a
   // row stands for.
-  function pickList(title, values, filter, toFields, reload, { nameOf, unit, limit, hint } = {}) {
+  function pickList(title, values, filter, toFields, reload, { nameOf, unit, limit, hint, extras } = {}) {
     return section(title, [
       shareTable(values, unit === undefined ? null : unit, nameOf, limit || 8,
-        (key) => toggleFields(filter, toFields(key), reload), (key) => hasFields(filter, toFields(key))),
+        (key) => toggleFields(filter, toFields(key), reload), (key) => hasFields(filter, toFields(key)), extras),
       hint ? el("p", { class: "hint" }, hint) : null,
     ]);
   }
@@ -1303,8 +1313,16 @@
     toggleFields(state.eventFilter, fields, reloadEvents);
   }
 
-  function topList(title, values, list) {
-    return pickList(title, values, state.eventFilter, LIST_FIELDS[list], reloadEvents);
+  // The value of the error code that keeps the calls that worked (combos.py).
+  const NO_ERROR = "(none)";
+
+  // A value of a filter as the page names it.
+  function valueName(value) {
+    return value === NO_ERROR ? t("trail.noError") : value;
+  }
+
+  function topList(title, values, list, options) {
+    return pickList(title, values, state.eventFilter, LIST_FIELDS[list], reloadEvents, { nameOf: valueName, ...options });
   }
 
   // A value in the table of events that narrows the list to it; the row
@@ -1411,7 +1429,10 @@
         topList(t("trail.principals"), numbers && numbers.principals, "principals"),
         topList(t("trail.sources"), numbers && numbers.sources, "sources"),
         topList(t("trail.changesBy"), numbers && numbers.changes, "changes"),
-        topList(t("trail.errorCodes"), numbers && numbers.error_codes, "error_codes"),
+        // The calls that worked, under the codes: a click keeps them.
+        topList(t("trail.errorCodes"), numbers && numbers.error_codes, "error_codes", {
+          extras: numbers ? [[NO_ERROR, Number(numbers.events || 0) - Number(numbers.errors || 0)]] : [],
+        }),
         topList(t("trail.regions"), numbers && numbers.regions, "regions"),
       ]),
       el("section", { class: "panel", id: "events" }, [
