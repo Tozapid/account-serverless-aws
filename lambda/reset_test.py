@@ -1,7 +1,8 @@
 import json
 import os
 import unittest
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
+from unittest import mock
 
 import app
 import common
@@ -13,6 +14,14 @@ DEMO = "demo@example.com"
 
 class ResetTest(unittest.TestCase):
     def setUp(self):
+        # Two in the afternoon of today: the seed makes most of its requests
+        # then, and a run just after midnight would find no record of the new
+        # day and none of its last hour.
+        today = datetime.now(timezone.utc).date()
+        afternoon = datetime(today.year, today.month, today.day, 14, tzinfo=timezone.utc)
+        clock = mock.patch.object(common, "now_utc", lambda: afternoon)
+        clock.start()
+        self.addCleanup(clock.stop)
         self.fakes = fakes.install()
         os.environ.update({"TABLE_NAME": "account", "USER_POOL_ID": "pool", "ADMIN_GROUP": "admins", "DEMO_EMAIL": DEMO,
                            "DEMO_PASSWORD_PARAMETER": "/account-serverless/admin-password", "COST_TAG": "Project",
